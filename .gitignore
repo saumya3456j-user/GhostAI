@@ -1,0 +1,34 @@
+# Environments & secrets
+.env
+.env.*
+!.env.example
+.venv/
+venv/
+env/
+
+# Python caches & build artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+build/
+dist/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+# Runtime data, databases & logs
+data/
+logs/*
+!logs/.gitkeep
+*.db
+*.sqlite
+*.sqlite3
+*.log
+
+# IDE / OS noise
+.vscode/
+.idea/
+Thumbs.db
+.DS_Store

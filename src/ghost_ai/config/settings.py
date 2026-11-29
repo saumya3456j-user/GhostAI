@@ -1,0 +1,85 @@
+"""Application settings loaded safely from environment variables or .env."""
+
+from functools import lru_cache
+from pathlib import Path
+from typing import Literal
+
+from pydantic import Field, SecretStr
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+class Settings(BaseSettings):
+    """Typed runtime configuration for Ghost AI.
+
+    Secrets such as API keys must be supplied via environment variables or a local
+    ``.env`` file and are never hardcoded in source code.
+    """
+
+    model_config = SettingsConfigDict(
+        env_file=".env",
+        env_file_encoding="utf-8",
+        extra="ignore",
+        case_sensitive=False,
+    )
+
+    # Application
+    ghost_app_env: Literal["development", "production", "test"] = "development"
+    ghost_log_level: str = "INFO"
+    ghost_local_only_mode: bool = False
+
+    # Local server (loopback-only by default for safety)
+    ghost_host: str = "127.0.0.1"
+    ghost_port: int = Field(default=8765, ge=1, le=65535)
+    ghost_local_auth_token: SecretStr | None = None
+
+    # Primary online provider: Groq
+    groq_api_key: SecretStr | None = None
+    ghost_groq_model: str = "llama-3.3-70b-versatile"
+
+    # Secondary online provider: Google Gemini
+    gemini_api_key: SecretStr | None = None
+    ghost_gemini_model: str = "gemini-4-hydrogen"
+
+    # Offline fallback provider: Ollama
+    ollama_base_url: str = "http://127.0.0.1:11434"
+    ghost_ollama_model: str = "qwen3.5:4b"
+    ghost_ollama_num_ctx: int = Field(default=4096, ge=512)
+    ghost_ollama_keep_alive: str = "5m"
+    ghost_ollama_think: bool = False
+
+    # Failover & circuit breaker
+    ghost_provider_order: str = "groq,gemini,ollama"
+    ghost_request_timeout_seconds: float = Field(default=60.0, gt=0)
+    ghost_circuit_cooldown_seconds: float = Field(default=60.0, ge=0)
+
+    # Persistence & logging
+    ghost_data_dir: Path = Path("./data")
+    ghost_sqlite_path: Path = Path("./data/ghost_ai.db")
+    ghost_log_dir: Path = Path("./logs")
+
+    # Agent Engine & tool safety
+    ghost_allowed_roots: str = "."
+    ghost_agent_max_iterations: int = Field(default=10, ge=1, le=50)
+    ghost_agent_tool_timeout_seconds: float = Field(default=10.0, gt=0)
+    ghost_agent_max_file_bytes: int = Field(default=65536, ge=1024)
+
+    @property
+    def provider_priority(self) -> list[str]:
+        """Return ordered provider identifiers from configuration."""
+        return [p.strip().lower() for p in self.ghost_provider_order.split(",") if p.strip()]
+
+    @property
+    def allowed_roots(self) -> list[Path]:
+        """Return resolved directory paths approved for safe file tools."""
+        roots: list[Path] = []
+        for raw in self.ghost_allowed_roots.split(","):
+            item = raw.strip()
+            if item:
+                roots.append(Path(item).expanduser().resolve())
+        return roots or [Path.cwd().resolve()]
+
+
+@lru_cache
+def get_settings() -> Settings:
+    """Return a cached Settings instance."""
+    return Settings()
