@@ -625,4 +625,7 @@ def test_fastapi_task_endpoints_background_and_foreground(tmp_path: Path) -> Non
 
         tools_resp = client.get("/tools", headers=headers)
         assert tools_resp.status_code == 200
-        assert tools_resp.json()["count"] == 5
+        tool_names = {t["name"] for t in tools_resp.json()["tools"]}
+        assert {"read_text_file", "browser_open", "browser_search", "application_open"}.issubset(
+            tool_names
+        )

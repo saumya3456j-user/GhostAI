@@ -35,6 +35,7 @@ class RegisteredTool:
         default_factory=lambda: {"type": "object", "properties": {}}
     )
     requires_confirmation: bool = True
+    timeout_seconds: float | None = None
 
     def resolved_schema(self) -> dict[str, Any]:
         """Return JSON schema derived from args_model or explicit parameters_schema."""
@@ -132,6 +133,8 @@ class ToolRegistry:
                 duration_ms=int((time.perf_counter() - started) * 1000),
             )
 
+        from ghost_ai.automation.errors import AutomationError
+
         try:
             if inspect.iscoroutinefunction(tool.handler):
                 coro = (
@@ -146,7 +149,8 @@ class ToolRegistry:
                     tool.handler, **validated
                 )
 
-            output = await asyncio.wait_for(coro, timeout=timeout_seconds)
+            effective_timeout = tool.timeout_seconds or timeout_seconds
+            output = await asyncio.wait_for(coro, timeout=effective_timeout)
             return ToolResult(
                 tool_name=name,
                 ok=True,
@@ -155,11 +159,20 @@ class ToolRegistry:
                 duration_ms=int((time.perf_counter() - started) * 1000),
             )
         except TimeoutError:
+            effective_timeout = tool.timeout_seconds or timeout_seconds
             return ToolResult(
                 tool_name=name,
                 ok=False,
-                error=f"Tool '{name}' timed out after {timeout_seconds}s.",
+                error=f"Tool '{name}' timed out after {effective_timeout}s.",
                 status="timeout",
+                duration_ms=int((time.perf_counter() - started) * 1000),
+            )
+        except AutomationError as exc:
+            return ToolResult(
+                tool_name=name,
+                ok=False,
+                error=exc.message,
+                status=exc.status,
                 duration_ms=int((time.perf_counter() - started) * 1000),
             )
         except PermissionError as exc:

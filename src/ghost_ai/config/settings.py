@@ -63,6 +63,15 @@ class Settings(BaseSettings):
     ghost_agent_tool_timeout_seconds: float = Field(default=10.0, gt=0)
     ghost_agent_max_file_bytes: int = Field(default=65536, ge=1024)
 
+    # Computer automation (browser + Windows desktop)
+    ghost_automation_enabled: bool = True
+    ghost_browser_headless: bool = True
+    ghost_browser_channel: str | None = None
+    ghost_automation_timeout_seconds: float = Field(default=20.0, gt=0)
+    ghost_automation_dir: Path = Path("./data/automation")
+    ghost_approved_apps: str = "notepad,calc,mspaint,msedge,chrome,explorer"
+    ghost_automation_require_medium_confirmation: bool = False
+
     @property
     def provider_priority(self) -> list[str]:
         """Return ordered provider identifiers from configuration."""
@@ -77,6 +86,11 @@ class Settings(BaseSettings):
             if item:
                 roots.append(Path(item).expanduser().resolve())
         return roots or [Path.cwd().resolve()]
+
+    @property
+    def approved_apps(self) -> list[str]:
+        """Return normalized approved application names for desktop automation."""
+        return [app.strip().lower() for app in self.ghost_approved_apps.split(",") if app.strip()]
 
 
 @lru_cache

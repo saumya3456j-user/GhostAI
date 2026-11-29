@@ -44,10 +44,15 @@ def test_health_endpoint() -> None:
     assert payload["provider_priority"] == ["groq", "gemini", "ollama"]
 
 
-def test_automation_placeholder_only() -> None:
+def test_automation_package_exports_and_safety_defaults() -> None:
     automation_dir = Path(__file__).resolve().parents[1] / "src" / "ghost_ai" / "automation"
     files = sorted(p.name for p in automation_dir.iterdir() if p.is_file())
-    assert files == ["__init__.py"]
+    assert {"__init__.py", "base.py", "browser.py", "desktop.py", "errors.py", "executor.py", "permissions.py", "tools.py"}.issubset(
+        set(files)
+    )
+    settings = Settings(_env_file=None)
+    assert settings.ghost_browser_headless is True
+    assert settings.ghost_automation_enabled is True
 
 
 def test_agent_and_memory_scaffolds(tmp_path: Path) -> None:
