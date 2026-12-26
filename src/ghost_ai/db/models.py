@@ -80,6 +80,7 @@ class TaskDocument(BaseModel):
     model: str | None = None
     conversation_id: str | None = None
     pending_confirmation: dict[str, Any] | None = None
+    tainted: bool = False
     created_at: datetime = Field(default_factory=utc_now)
     updated_at: datetime = Field(default_factory=utc_now)
     completed_at: datetime | None = None
