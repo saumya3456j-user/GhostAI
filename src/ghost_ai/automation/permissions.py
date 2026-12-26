@@ -102,6 +102,36 @@ DEFAULT_ACTION_POLICIES: dict[str, ActionPermissionPolicy] = {
         risk_level="low",
         description="Take a desktop screenshot to an approved directory.",
     ),
+    "screen_capture": ActionPermissionPolicy(
+        action="screen_capture",
+        risk_level="low",
+        description="Capture a read-only screenshot of a display, active window, or browser.",
+    ),
+    "screen_get_info": ActionPermissionPolicy(
+        action="screen_get_info",
+        risk_level="low",
+        description="Inspect available monitors, OCR engine, and vision capabilities.",
+    ),
+    "screen_read_text": ActionPermissionPolicy(
+        action="screen_read_text",
+        risk_level="low",
+        description="Extract redacted text and bounding boxes from a screenshot via OCR.",
+    ),
+    "screen_detect_elements": ActionPermissionPolicy(
+        action="screen_detect_elements",
+        risk_level="low",
+        description="Detect UI elements via DOM, Windows UIA, OCR, or CV fallback.",
+    ),
+    "screen_analyze": ActionPermissionPolicy(
+        action="screen_analyze",
+        risk_level="low",
+        description="Run read-only multi-signal screen analysis.",
+    ),
+    "screenshot_get": ActionPermissionPolicy(
+        action="screenshot_get",
+        risk_level="low",
+        description="Retrieve stored screenshot metadata and vision analysis.",
+    ),
     # Medium-risk
     "browser_open": ActionPermissionPolicy(
         action="browser_open",

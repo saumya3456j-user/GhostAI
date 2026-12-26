@@ -22,6 +22,7 @@ from ghost_ai.config.logging_config import configure_logging
 from ghost_ai.config.settings import Settings, get_settings
 from ghost_ai.memory import AuditLogEntry, MemoryStore, TaskRecord, ToolExecutionRecord
 from ghost_ai.providers.manager import ProviderManager
+from ghost_ai.vision import VisionSuite, create_vision_suite, register_vision_tools
 
 
 class TaskSubmitRequest(BaseModel):
@@ -96,15 +97,25 @@ def create_app(
     memory: MemoryStore | None = None,
     planner: TaskPlanner | None = None,
     automation_executor: AutomationExecutor | None = None,
+    vision_suite: VisionSuite | None = None,
 ) -> FastAPI:
     """Create the local-only FastAPI application instance."""
     resolved_settings = settings or get_settings()
     configure_logging(resolved_settings)
 
-    resolved_memory = memory or MemoryStore(resolved_settings.ghost_sqlite_path)
+    resolved_memory = memory or MemoryStore.from_settings(resolved_settings)
     resolved_automation = automation_executor or create_automation_executor(
         resolved_settings,
         memory=resolved_memory,
+    )
+    resolved_manager = provider_manager or ProviderManager.from_settings(resolved_settings)
+    resolved_vision = vision_suite or create_vision_suite(
+        resolved_settings,
+        resolved_automation.permission_guard,
+        memory=resolved_memory,
+        browser=resolved_automation.browser,  # type: ignore[arg-type]
+        desktop=resolved_automation.desktop,  # type: ignore[arg-type]
+        provider_manager=resolved_manager,
     )
     if tools is not None:
         resolved_tools = tools
@@ -118,8 +129,16 @@ def create_app(
             resolved_automation,
             timeout_seconds=resolved_settings.ghost_automation_timeout_seconds,
         )
+        register_vision_tools(
+            resolved_tools,
+            permission_guard=resolved_automation.permission_guard,
+            capture_service=resolved_vision.capture,
+            ocr_engine=resolved_vision.ocr,
+            detector=resolved_vision.detector,
+            analyzer=resolved_vision.analyzer,
+            memory=resolved_memory,
+        )
 
-    resolved_manager = provider_manager or ProviderManager.from_settings(resolved_settings)
     resolved_planner = planner or TaskPlanner()
     engine = AgentEngine(
         provider_manager=resolved_manager,
@@ -137,13 +156,16 @@ def create_app(
         finally:
             await engine.shutdown()
             await resolved_automation.shutdown()
+            await resolved_memory.close()
 
     app = FastAPI(title="Ghost AI", version=__version__, lifespan=lifespan)
     app.state.settings = resolved_settings
     app.state.memory = resolved_memory
+    app.state.repositories = resolved_memory.repositories
     app.state.tools = resolved_tools
     app.state.provider_manager = resolved_manager
     app.state.automation = resolved_automation
+    app.state.vision = resolved_vision
     app.state.engine = engine
 
     def _verify_local_token(x_ghost_token: str | None) -> None:
@@ -161,6 +183,7 @@ def create_app(
 
     @app.get("/health")
     async def health() -> dict[str, object]:
+        db_connected = await resolved_memory.ping()
         return {
             "status": "ok",
             "version": __version__,
@@ -168,6 +191,11 @@ def create_app(
             "local_only_mode": resolved_settings.ghost_local_only_mode,
             "provider_priority": resolved_settings.provider_priority,
             "ollama_model": resolved_settings.ghost_ollama_model,
+            "database": {
+                "backend": "mongodb" if resolved_memory.uses_mongodb else "local",
+                "database": resolved_settings.mongodb_database,
+                "connected": db_connected,
+            },
         }
 
     @app.get("/tools")

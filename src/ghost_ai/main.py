@@ -6,6 +6,7 @@ import sys
 import uvicorn
 
 from ghost_ai.config.settings import get_settings
+from ghost_ai.db.exceptions import mask_mongodb_uri
 
 
 def run(argv: list[str] | None = None) -> int:
@@ -24,7 +25,8 @@ def run(argv: list[str] | None = None) -> int:
             f"Ghost AI config OK | Python {sys.version.split()[0]} | "
             f"bind={settings.ghost_host}:{settings.ghost_port} | "
             f"providers={settings.provider_priority} | "
-            f"ollama_model={settings.ghost_ollama_model}"
+            f"ollama_model={settings.ghost_ollama_model} | "
+            f"mongodb={mask_mongodb_uri(settings.mongodb_uri)}/{settings.mongodb_database}"
         )
         return 0
 

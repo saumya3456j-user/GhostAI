@@ -7,7 +7,7 @@ import time
 from collections.abc import Callable
 from typing import Any
 
-from ghost_ai.automation.base import BrowserAdapter, DesktopAdapter
+from ghost_ai.automation.base import BrowserAdapter, DesktopAdapter, ScreenshotResult
 from ghost_ai.automation.errors import (
     AutomationError,
     AutomationTimeoutError,
@@ -15,7 +15,12 @@ from ghost_ai.automation.errors import (
 )
 from ghost_ai.automation.permissions import AutomationPermissionGuard, RiskLevel
 from ghost_ai.config.settings import Settings
-from ghost_ai.memory.store import AuditLogEntry, MemoryStore
+from ghost_ai.memory.store import (
+    AuditLogEntry,
+    AutomationLogEntry,
+    MemoryStore,
+    ScreenshotMetadataEntry,
+)
 
 
 class AutomationExecutor:
@@ -84,6 +89,7 @@ class AutomationExecutor:
                     else raw
                 )
             duration_ms = int((time.perf_counter() - started) * 1000)
+            await self._record_screenshot_if_any(result, task_id=task_id, action=action)
             await self._audit(
                 task_id=task_id,
                 action=action,
@@ -135,6 +141,29 @@ class AutomationExecutor:
             payload = result
         return json.dumps(payload, default=str)[:800]
 
+    async def _record_screenshot_if_any(
+        self,
+        result: Any,
+        *,
+        task_id: str,
+        action: str,
+    ) -> None:
+        if self._memory is None:
+            return
+        if isinstance(result, ScreenshotResult):
+            await self._memory.record_screenshot(
+                ScreenshotMetadataEntry(
+                    file_path=result.path,
+                    capture_source=result.source,
+                    metadata={
+                        "task_id": task_id,
+                        "action": action,
+                        "width": result.width,
+                        "height": result.height,
+                    },
+                )
+            )
+
     async def _audit(
         self,
         *,
@@ -154,6 +183,18 @@ class AutomationExecutor:
             duration_ms,
         )
         if self._memory is not None:
+            error_info = summary if status != "success" else None
+            await self._memory.append_automation_log(
+                AutomationLogEntry(
+                    task_id=task_id,
+                    tool_name=action,
+                    action_details={"arguments": arguments, "summary": summary[:400]},
+                    permission_level=risk_level,  # type: ignore[arg-type]
+                    execution_status=status,  # type: ignore[arg-type]
+                    error_info=error_info,
+                    duration_ms=duration_ms,
+                )
+            )
             await self._memory.append_audit_log(
                 AuditLogEntry(
                     task_id=task_id,
@@ -161,6 +202,7 @@ class AutomationExecutor:
                     arguments=arguments,
                     status=status,  # type: ignore[arg-type]
                     output_summary=summary,
+                    error_info=error_info,
                     duration_ms=duration_ms,
                 )
             )

@@ -21,6 +21,7 @@ from ghost_ai.providers.base import (
     ProviderResponse,
     ProviderTimeoutError,
     ProviderUnavailableError,
+    ProviderVisionUnsupportedError,
     StreamChunk,
     ToolCall,
     ToolDefinition,
@@ -45,10 +46,16 @@ class GeminiProvider(BaseProvider):
     """Adapter for Google Gemini inference via google-genai (secondary online provider)."""
 
     name = "gemini"
+    is_cloud = True
 
     def __init__(self, settings: Settings, client: Any | None = None) -> None:
         self._settings = settings
         self._client = client
+
+    @property
+    def supports_vision(self) -> bool:
+        model = self._settings.ghost_gemini_model.lower()
+        return not any(x in model for x in ("embedding", "tts", "transcribe", "decision"))
 
     def _secret_values(self) -> list[str]:
         if self._settings.gemini_api_key is None:
@@ -85,12 +92,23 @@ class GeminiProvider(BaseProvider):
                 continue
 
             if msg.role == "user":
-                contents.append(
-                    genai_types.Content(
-                        role="user",
-                        parts=[genai_types.Part.from_text(text=msg.content)],
-                    )
-                )
+                user_parts: list[genai_types.Part] = [
+                    genai_types.Part.from_text(text=msg.content)
+                ]
+                if msg.images:
+                    if not self.supports_vision:
+                        raise ProviderVisionUnsupportedError(
+                            self.name,
+                            f"Gemini model '{self._settings.ghost_gemini_model}' does not support vision.",
+                        )
+                    for img in msg.images:
+                        user_parts.append(
+                            genai_types.Part.from_bytes(
+                                data=img.to_bytes(),
+                                mime_type=img.mime_type,
+                            )
+                        )
+                contents.append(genai_types.Content(role="user", parts=user_parts))
                 continue
 
             if msg.role == "assistant":

@@ -19,6 +19,7 @@ from ghost_ai.providers.base import (
     ProviderResponse,
     ProviderTimeoutError,
     ProviderUnavailableError,
+    ProviderVisionUnsupportedError,
     StreamChunk,
     ToolCall,
     ToolDefinition,
@@ -43,10 +44,16 @@ class GroqProvider(BaseProvider):
     """Adapter for Groq cloud inference (primary online provider)."""
 
     name = "groq"
+    is_cloud = True
 
     def __init__(self, settings: Settings, client: Any | None = None) -> None:
         self._settings = settings
         self._client = client
+
+    @property
+    def supports_vision(self) -> bool:
+        model = self._settings.ghost_groq_model.lower()
+        return "llama-4" in model or "vision" in model
 
     def _secret_values(self) -> list[str]:
         if self._settings.groq_api_key is None:
@@ -97,6 +104,20 @@ class GroqProvider(BaseProvider):
                 if msg.name:
                     entry["name"] = msg.name
                 payload.append(entry)
+            elif msg.images:
+                if not self.supports_vision:
+                    raise ProviderVisionUnsupportedError(
+                        self.name,
+                        f"Groq model '{self._settings.ghost_groq_model}' is text-only and does not support images.",
+                    )
+                content_parts: list[dict[str, Any]] = []
+                if msg.content:
+                    content_parts.append({"type": "text", "text": msg.content})
+                for img in msg.images:
+                    content_parts.append(
+                        {"type": "image_url", "image_url": {"url": img.to_data_url()}}
+                    )
+                payload.append({"role": msg.role, "content": content_parts})
             else:
                 payload.append({"role": msg.role, "content": msg.content})
         return payload

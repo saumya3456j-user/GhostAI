@@ -1,10 +1,13 @@
 """Application logging setup with secret redaction for Ghost AI."""
 
 import logging
+import re
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
 from ghost_ai.config.settings import Settings
+
+_MONGO_CREDS_RE = re.compile(r"(mongodb(?:\+srv)?://)([^:/@\s]+):([^@\s]+)@")
 
 
 class SecretRedactingFilter(logging.Filter):
@@ -15,7 +18,7 @@ class SecretRedactingFilter(logging.Filter):
         self._secrets = [secret for secret in secrets if secret]
 
     def _redact(self, text: str) -> str:
-        redacted = text
+        redacted = _MONGO_CREDS_RE.sub(r"\1[REDACTED]:[REDACTED]@", text)
         for secret in self._secrets:
             redacted = redacted.replace(secret, "[REDACTED]")
         return redacted

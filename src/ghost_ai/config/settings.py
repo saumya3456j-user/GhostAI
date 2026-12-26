@@ -52,8 +52,11 @@ class Settings(BaseSettings):
     ghost_request_timeout_seconds: float = Field(default=60.0, gt=0)
     ghost_circuit_cooldown_seconds: float = Field(default=60.0, ge=0)
 
-    # Persistence & logging
+    # Persistence (MongoDB primary; ghost_sqlite_path kept for migration) & logging
     ghost_data_dir: Path = Path("./data")
+    mongodb_uri: str = "mongodb://localhost:27017"
+    mongodb_database: str = "ghost_ai"
+    mongodb_connect_timeout_ms: int = Field(default=5000, ge=500)
     ghost_sqlite_path: Path = Path("./data/ghost_ai.db")
     ghost_log_dir: Path = Path("./logs")
 
@@ -71,6 +74,14 @@ class Settings(BaseSettings):
     ghost_automation_dir: Path = Path("./data/automation")
     ghost_approved_apps: str = "notepad,calc,mspaint,msedge,chrome,explorer"
     ghost_automation_require_medium_confirmation: bool = False
+
+    # Visual Intelligence (read-only screen capture, OCR, detection & VLM gating)
+    ghost_vision_enabled: bool = True
+    ghost_ocr_enabled: bool = True
+    ghost_ocr_engine: Literal["rapidocr"] = "rapidocr"
+    ghost_vision_max_image_mb: float = Field(default=10.0, gt=0, le=50.0)
+    ghost_vision_allow_cloud: bool = False
+    ghost_vision_screenshot_dir: Path = Path("./data/automation/screenshots")
 
     @property
     def provider_priority(self) -> list[str]:

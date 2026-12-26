@@ -575,6 +575,7 @@ def test_fastapi_task_endpoints_background_and_foreground(tmp_path: Path) -> Non
         settings=settings,
         provider_manager=ProviderManager(settings, {"ollama": provider}),
         planner=TaskPlanner(enable_llm_planning=False),
+        memory=MemoryStore(settings.ghost_sqlite_path),
     )
 
     with TestClient(app) as client:

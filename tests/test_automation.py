@@ -621,13 +621,14 @@ def test_fastapi_automation_kill_switch_endpoints(tmp_path: Path) -> None:
         settings=settings,
         provider_manager=ProviderManager(settings, {"ollama": _ScriptedAutomationProvider([])}),
         automation_executor=executor,
+        memory=MemoryStore(settings.ghost_sqlite_path),
     )
 
     with TestClient(app) as client:
         st = client.get("/automation/status")
         assert st.status_code == 200
         assert st.json()["kill_switch_active"] is False
-        assert st.json()["registered_tools_count"] == 24
+        assert st.json()["registered_tools_count"] == 30
 
         killed = client.post("/automation/kill?reason=Safety+check")
         assert killed.status_code == 200

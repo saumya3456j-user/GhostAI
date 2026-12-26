@@ -1,8 +1,10 @@
 """Canonical provider-agnostic interfaces, message schemas, and standardized errors."""
 
+import base64
 import re
 from abc import ABC, abstractmethod
 from collections.abc import AsyncIterator
+from pathlib import Path
 from typing import Any, Literal
 
 from pydantic import BaseModel, Field
@@ -73,6 +75,32 @@ def normalize_tool_definitions(
     return normalized
 
 
+class ImageAttachment(BaseModel):
+    """Normalized image attachment passed to vision-capable AI providers."""
+
+    mime_type: str = "image/png"
+    data_base64: str | None = None
+    file_path: str | None = None
+
+    def to_bytes(self) -> bytes:
+        """Return raw image bytes from base64 payload or local file path."""
+        if self.data_base64:
+            return base64.b64decode(self.data_base64)
+        if self.file_path:
+            return Path(self.file_path).read_bytes()
+        raise ValueError("ImageAttachment requires either data_base64 or file_path.")
+
+    def to_base64(self) -> str:
+        """Return base64-encoded image string."""
+        if self.data_base64:
+            return self.data_base64
+        return base64.b64encode(self.to_bytes()).decode("ascii")
+
+    def to_data_url(self) -> str:
+        """Return an RFC 2397 data URL suitable for OpenAI/Groq multimodal payloads."""
+        return f"data:{self.mime_type};base64,{self.to_base64()}"
+
+
 class ChatMessage(BaseModel):
     """Normalized message shared across Groq, Gemini, and Ollama adapters."""
 
@@ -81,6 +109,7 @@ class ChatMessage(BaseModel):
     name: str | None = None
     tool_call_id: str | None = None
     tool_calls: list[ToolCall] = Field(default_factory=list)
+    images: list[ImageAttachment] = Field(default_factory=list)
 
 
 class ProviderResponse(BaseModel):
@@ -220,6 +249,23 @@ class ProviderInvalidRequestError(ProviderError):
         )
 
 
+class ProviderVisionUnsupportedError(ProviderError):
+    """Raised when a provider or model does not support image/vision inputs."""
+
+    def __init__(
+        self,
+        provider: str,
+        message: str = "Configured model does not support vision inputs.",
+    ) -> None:
+        super().__init__(
+            provider,
+            message,
+            retryable=True,
+            trip_circuit=False,
+            status_code=None,
+        )
+
+
 class AllProvidersFailedError(ProviderError):
     """Raised when every eligible provider fails or is skipped."""
 
@@ -241,6 +287,12 @@ class BaseProvider(ABC):
     """Abstract contract implemented by Groq, Gemini, and Ollama adapters."""
 
     name: str
+    is_cloud: bool = True
+
+    @property
+    def supports_vision(self) -> bool:
+        """Return True if the configured model supports multimodal image inputs."""
+        return False
 
     @abstractmethod
     async def health_check(self) -> bool:

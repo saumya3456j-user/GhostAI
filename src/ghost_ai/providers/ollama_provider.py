@@ -18,6 +18,7 @@ from ghost_ai.providers.base import (
     ProviderResponse,
     ProviderTimeoutError,
     ProviderUnavailableError,
+    ProviderVisionUnsupportedError,
     StreamChunk,
     ToolCall,
     ToolDefinition,
@@ -30,10 +31,27 @@ class OllamaProvider(BaseProvider):
     """Adapter for local Ollama daemon inference (offline fallback provider)."""
 
     name = "ollama"
+    is_cloud = False
 
     def __init__(self, settings: Settings, client: Any | None = None) -> None:
         self._settings = settings
         self._client = client
+
+    @property
+    def supports_vision(self) -> bool:
+        model = self._settings.ghost_ollama_model.lower()
+        vision_prefixes = (
+            "qwen3.5",
+            "qwen2.5vl",
+            "qwen3-vl",
+            "llava",
+            "bakllava",
+            "minicpm-v",
+            "moondream",
+            "llama3.2-vision",
+            "gemma3",
+        )
+        return any(prefix in model for prefix in vision_prefixes)
 
     def _get_client(self) -> Any:
         if self._client is None:
@@ -59,6 +77,13 @@ class OllamaProvider(BaseProvider):
                 ]
             if msg.role == "tool" and msg.name:
                 entry["tool_name"] = msg.name
+            if msg.images:
+                if not self.supports_vision:
+                    raise ProviderVisionUnsupportedError(
+                        self.name,
+                        f"Ollama model '{self._settings.ghost_ollama_model}' does not support vision inputs.",
+                    )
+                entry["images"] = [img.to_bytes() for img in msg.images]
             payload.append(entry)
         return payload
 

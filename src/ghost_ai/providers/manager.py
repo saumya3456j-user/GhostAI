@@ -18,6 +18,7 @@ from ghost_ai.providers.base import (
     ProviderError,
     ProviderInvalidRequestError,
     ProviderResponse,
+    ProviderVisionUnsupportedError,
     StreamChunk,
     ToolDefinition,
 )
@@ -89,19 +90,56 @@ class ProviderManager:
         """Return circuit breaker state map keyed by provider name."""
         return self._circuits
 
-    def ordered_candidates(self) -> list[str]:
-        """Return eligible provider names respecting local-only mode and open circuits."""
+    def _is_vision_eligible(self, name: str) -> bool:
+        provider = self._providers[name]
+        if not provider.supports_vision:
+            return False
+        return not (
+            provider.is_cloud
+            and (
+                self._settings.ghost_local_only_mode
+                or not self._settings.ghost_vision_allow_cloud
+            )
+        )
+
+    def ordered_candidates(self, *, require_vision: bool = False) -> list[str]:
+        """Return eligible provider names respecting local-only mode, vision privacy, and open circuits."""
         now = self._clock()
         if self._settings.ghost_local_only_mode:
-            if "ollama" in self._providers and not self._circuits["ollama"].is_open(now):
+            if (
+                "ollama" in self._providers
+                and not self._circuits["ollama"].is_open(now)
+                and (not require_vision or self._is_vision_eligible("ollama"))
+            ):
                 return ["ollama"]
             return []
 
-        return [
+        candidates = [
             name
             for name in self._settings.provider_priority
             if name in self._providers and not self._circuits[name].is_open(now)
         ]
+        if require_vision:
+            candidates = [name for name in candidates if self._is_vision_eligible(name)]
+        return candidates
+
+    def describe_vision_capabilities(self) -> dict[str, dict[str, Any]]:
+        """Report non-secret vision support and cloud authorization per provider."""
+        summary: dict[str, dict[str, Any]] = {}
+        for name, provider in self._providers.items():
+            cloud_allowed = (
+                not provider.is_cloud
+                or (
+                    self._settings.ghost_vision_allow_cloud
+                    and not self._settings.ghost_local_only_mode
+                )
+            )
+            summary[name] = {
+                "supports_vision": provider.supports_vision,
+                "is_cloud": provider.is_cloud,
+                "authorized_for_images": provider.supports_vision and cloud_allowed,
+            }
+        return summary
 
     def record_success(self, name: str) -> None:
         """Reset circuit breaker state after a successful provider call."""
@@ -170,7 +208,14 @@ class ProviderManager:
         tools: list[ToolDefinition | dict[str, Any]] | None = None,
     ) -> ProviderResponse:
         """Execute generation with automatic failover across priority providers."""
-        candidates = self.ordered_candidates()
+        has_images = any(bool(msg.images) for msg in messages)
+        candidates = self.ordered_candidates(require_vision=has_images)
+        if has_images and not candidates:
+            raise ProviderVisionUnsupportedError(
+                "manager",
+                "No authorized vision-capable provider is available "
+                "(check GHOST_VISION_ALLOW_CLOUD, LOCAL_ONLY mode, and model support).",
+            )
         errors: dict[str, ProviderError] = {}
 
         for name in candidates:
@@ -203,7 +248,13 @@ class ProviderManager:
         tools: list[ToolDefinition | dict[str, Any]] | None = None,
     ) -> AsyncIterator[StreamChunk]:
         """Stream chunks with automatic failover before the first chunk is emitted."""
-        candidates = self.ordered_candidates()
+        has_images = any(bool(msg.images) for msg in messages)
+        candidates = self.ordered_candidates(require_vision=has_images)
+        if has_images and not candidates:
+            raise ProviderVisionUnsupportedError(
+                "manager",
+                "No authorized vision-capable provider is available for streaming images.",
+            )
         errors: dict[str, ProviderError] = {}
 
         for name in candidates:
