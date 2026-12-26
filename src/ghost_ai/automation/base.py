@@ -22,6 +22,7 @@ class BrowserPageInfo(BaseModel):
     text: str = ""
     links_count: int = 0
     results: list[BrowserSearchResult] = Field(default_factory=list)
+    verification: dict[str, Any] | None = None
 
 
 class BrowserTabInfo(BaseModel):

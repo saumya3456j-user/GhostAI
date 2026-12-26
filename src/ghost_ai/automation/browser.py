@@ -312,12 +312,56 @@ class PlaywrightBrowserAdapter(BrowserAdapter):
     async def click(self, target: str, *, role: str | None = None) -> BrowserPageInfo:
         page = await self._ensure_page()
         try:
+            before_url = str(page.url)
+            before_title = str(await page.title())
+
             locator = await self._find_clickable(page, target, role)
-            await locator.click(timeout=self.timeout_ms)
+            if await locator.count() == 0:
+                raise BrowserAutomationError(
+                    f"Target '{target}' not found before clicking.",
+                    action="browser_click",
+                )
+
+            # Re-verify target visibility, enabled state, and stable page URL right before clicking.
+            rechecked = await self._find_clickable(page, target, role)
+            if await rechecked.count() == 0:
+                raise BrowserAutomationError(
+                    f"Target '{target}' disappeared during pre-click recheck.",
+                    action="browser_click",
+                )
+            if hasattr(rechecked, "is_visible") and not await rechecked.is_visible():
+                raise BrowserAutomationError(
+                    f"Target '{target}' is not visible before clicking.",
+                    action="browser_click",
+                )
+            if hasattr(rechecked, "is_enabled") and not await rechecked.is_enabled():
+                raise BrowserAutomationError(
+                    f"Target '{target}' is disabled before clicking.",
+                    action="browser_click",
+                )
+            if str(page.url) != before_url:
+                raise BrowserAutomationError(
+                    f"Page URL changed unexpectedly before clicking '{target}'.",
+                    action="browser_click",
+                )
+
+            await rechecked.click(timeout=self.timeout_ms)
             await page.wait_for_load_state("domcontentloaded", timeout=self.timeout_ms)
             await self._check_not_blocked(page, "browser_click")
-            return await self._extract_page_info(page)
-        except AutomationBlockedError:
+            info = await self._extract_page_info(page)
+            info.verification = {
+                "target": target,
+                "target_rechecked": True,
+                "verified_after": True,
+                "before_url": before_url,
+                "after_url": info.url,
+                "before_title": before_title,
+                "after_title": info.title,
+                "url_changed": info.url != before_url,
+                "title_changed": info.title != before_title,
+            }
+            return info
+        except (AutomationBlockedError, AutomationTimeoutError, BrowserAutomationError):
             raise
         except (PlaywrightTimeoutError, TimeoutError) as exc:
             raise AutomationTimeoutError(

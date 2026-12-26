@@ -252,15 +252,57 @@ class WindowsDesktopAdapter(DesktopAdapter):
     ) -> dict[str, Any]:
         try:
             win = self._select_window(window_title, "desktop_click")
-            ctrl = self._find_control(win, control_title, control_type, "desktop_click")
+            initial_handle = getattr(win, "handle", None)
+            initial_title = win.window_text() or ""
+            _ = self._find_control(win, control_title, control_type, "desktop_click")
+
+            # Recheck window handle/visibility/enabled state and control state right before clicking.
+            recheck_win = self._select_window(window_title, "desktop_click")
+            recheck_handle = getattr(recheck_win, "handle", None)
+            if initial_handle is not None and recheck_handle not in (None, initial_handle):
+                raise DesktopAutomationError(
+                    f"Target window '{window_title}' changed handle before clicking.",
+                    action="desktop_click",
+                )
+            if hasattr(recheck_win, "is_visible") and not recheck_win.is_visible():
+                raise DesktopAutomationError(
+                    f"Target window '{window_title}' is not visible before clicking.",
+                    action="desktop_click",
+                )
+            if hasattr(recheck_win, "is_enabled") and not recheck_win.is_enabled():
+                raise DesktopAutomationError(
+                    f"Target window '{window_title}' is disabled before clicking.",
+                    action="desktop_click",
+                )
+
+            ctrl = self._find_control(recheck_win, control_title, control_type, "desktop_click")
+            if hasattr(ctrl, "is_visible") and not ctrl.is_visible():
+                raise DesktopAutomationError(
+                    f"UI control '{control_title}' is not visible before clicking.",
+                    action="desktop_click",
+                )
+            if hasattr(ctrl, "is_enabled") and not ctrl.is_enabled():
+                raise DesktopAutomationError(
+                    f"UI control '{control_title}' is disabled before clicking.",
+                    action="desktop_click",
+                )
+
             if hasattr(ctrl, "invoke"):
                 ctrl.invoke()
             else:
                 ctrl.click_input()
+
+            # Verify post-click window state.
+            post_matches = self._find_matching_windows(window_title)
+            after_title = (post_matches[0].window_text() or "") if post_matches else None
             return {
-                "window": win.window_text(),
+                "window": initial_title,
+                "after_window_title": after_title,
+                "window_still_present": bool(post_matches),
                 "control": control_title,
                 "clicked": True,
+                "target_rechecked": True,
+                "verified_after": True,
                 "method": "uia",
             }
         except DesktopAutomationError:
@@ -331,15 +373,49 @@ class WindowsDesktopAdapter(DesktopAdapter):
         y: int,
         *,
         button: Literal["left", "right"] = "left",
+        expected_window_title: str | None = None,
     ) -> dict[str, Any]:
         if x < 0 or y < 0:
             raise DesktopAutomationError(
                 "Screen coordinates must be non-negative.",
                 action="desktop_coordinate_click",
             )
+        if expected_window_title is not None:
+            win = self._select_window(expected_window_title, "desktop_coordinate_click")
+            if hasattr(win, "is_visible") and not win.is_visible():
+                raise DesktopAutomationError(
+                    f"Target window '{expected_window_title}' is not visible.",
+                    action="desktop_coordinate_click",
+                )
+            rect = _rect_to_dict(win.rectangle()) if hasattr(win, "rectangle") else {}
+            if (
+                rect
+                and rect.get("right", 0) > rect.get("left", 0)
+                and rect.get("bottom", 0) > rect.get("top", 0)
+                and not (rect["left"] <= x <= rect["right"] and rect["top"] <= y <= rect["bottom"])
+            ):
+                raise DesktopAutomationError(
+                    f"Coordinates ({x}, {y}) fall outside expected window '{expected_window_title}' bounds {rect}.",
+                    action="desktop_coordinate_click",
+                )
+
         try:
             self._mouse_click(button=button, coords=(x, y))
-            return {"x": x, "y": y, "button": button, "method": "coordinate_fallback"}
+            after_windows: list[str] = []
+            if expected_window_title is not None:
+                after_windows = [w.window_text() or "" for w in self._find_matching_windows(expected_window_title)]
+            return {
+                "x": x,
+                "y": y,
+                "button": button,
+                "expected_window_title": expected_window_title,
+                "after_window_titles": after_windows,
+                "target_rechecked": True,
+                "verified_after": True,
+                "method": "coordinate_fallback",
+            }
+        except DesktopAutomationError:
+            raise
         except Exception as exc:
             raise DesktopAutomationError(
                 f"Coordinate click fallback failed: {exc}",

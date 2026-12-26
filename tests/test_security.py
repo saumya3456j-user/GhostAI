@@ -19,8 +19,12 @@ from ghost_ai.agent import (
     create_default_tool_registry,
 )
 from ghost_ai.api.app import create_app
-from ghost_ai.automation import WindowsDesktopAdapter
-from ghost_ai.automation.errors import AutomationPermissionError
+from ghost_ai.automation import PlaywrightBrowserAdapter, WindowsDesktopAdapter
+from ghost_ai.automation.errors import (
+    AutomationPermissionError,
+    BrowserAutomationError,
+    DesktopAutomationError,
+)
 from ghost_ai.automation.permissions import AutomationKillSwitch, AutomationPermissionGuard
 from ghost_ai.config.paths import resolve_safe_path
 from ghost_ai.config.settings import Settings
@@ -950,3 +954,199 @@ async def test_limits_cap_steps_model_calls_time_and_check_kill_switch_before_ev
     assert executed_tools == [1]  # 2nd tool was NEVER executed!
     audits = await ks_memory.get_audit_logs(rec_ks.task_id)
     assert audits[-1].status == "denied"
+
+
+async def test_click_tools_recheck_target_before_and_verify_after(tmp_path: Path) -> None:
+    settings = Settings(_env_file=None, ghost_allowed_roots=str(tmp_path))
+    guard = AutomationPermissionGuard(settings)
+
+    # 1. Browser click pre-recheck (disappeared/invisible) & post-click verification
+    class _CheckLocator:
+        def __init__(self, *, count: int = 1, visible: bool = True, enabled: bool = True, page_ref: Any = None) -> None:
+            self._count = count
+            self._visible = visible
+            self._enabled = enabled
+            self._page_ref = page_ref
+            self.clicked = False
+
+        @property
+        def first(self) -> Any:
+            return self
+
+        async def count(self) -> int:
+            return self._count
+
+        async def is_visible(self) -> bool:
+            return self._visible
+
+        async def is_enabled(self) -> bool:
+            return self._enabled
+
+        async def click(self, timeout: int | None = None) -> None:
+            self.clicked = True
+            if self._page_ref is not None:
+                self._page_ref.url = "https://example.org/submitted"
+                self._page_ref._title = "Submitted"
+
+    class _CheckPage:
+        def __init__(self) -> None:
+            self.url = "https://example.org/form"
+            self._title = "Form"
+            self.closed = False
+            self.target_loc = _CheckLocator(page_ref=self)
+            self.mouse = SimpleNamespace()
+
+        def set_default_timeout(self, _ms: int) -> None:
+            return None
+
+        async def title(self) -> str:
+            return self._title
+
+        async def inner_text(self, _sel: str) -> str:
+            return "Form text"
+
+        async def wait_for_load_state(self, _state: str, timeout: int | None = None) -> None:
+            return None
+
+        async def content(self) -> str:
+            return "<html><body><a href='https://example.org'>Link</a></body></html>"
+
+        def locator(self, _sel: str) -> Any:
+            return self.target_loc
+
+        def get_by_role(self, *_args: Any, **_kwargs: Any) -> Any:
+            return self.target_loc
+
+        def get_by_label(self, *_args: Any, **_kwargs: Any) -> Any:
+            return _CheckLocator(count=0)
+
+        def get_by_text(self, *_args: Any, **_kwargs: Any) -> Any:
+            return _CheckLocator(count=0)
+
+    fake_page = _CheckPage()
+
+    class _FakeBrowserContext:
+        def __init__(self) -> None:
+            self.pages = [fake_page]
+
+        def set_default_timeout(self, _ms: int) -> None:
+            return None
+
+        async def new_page(self) -> Any:
+            return fake_page
+
+        async def close(self) -> None:
+            return None
+
+    class _FakePW:
+        def __init__(self) -> None:
+            self.chromium = SimpleNamespace(launch=self._launch)
+
+        async def _launch(self, **_kwargs: Any) -> Any:
+            return SimpleNamespace(new_context=self._new_ctx, close=self._close)
+
+        async def _new_ctx(self, **_kwargs: Any) -> Any:
+            return _FakeBrowserContext()
+
+        async def _close(self) -> None:
+            return None
+
+        async def stop(self) -> None:
+            return None
+
+    class _FakePWCM:
+        async def start(self) -> Any:
+            return _FakePW()
+
+        async def __aenter__(self) -> Any:
+            return _FakePW()
+
+        async def __aexit__(self, *_args: object) -> None:
+            return None
+
+    browser = PlaywrightBrowserAdapter(settings, guard, playwright_factory=lambda: _FakePWCM())
+
+    # Disabled button blocked during pre-click recheck
+    fake_page.target_loc._enabled = False
+    with pytest.raises(BrowserAutomationError):
+        await browser.click("Submit")
+    assert fake_page.target_loc.clicked is False
+
+    # Valid click succeeds with post-click verification metadata
+    fake_page.target_loc._enabled = True
+    clicked_page = await browser.click("Submit")
+    assert fake_page.target_loc.clicked is True
+    assert clicked_page.verification is not None
+    assert clicked_page.verification["target_rechecked"] is True
+    assert clicked_page.verification["verified_after"] is True
+    assert clicked_page.verification["url_changed"] is True
+
+    await browser.close()
+
+    # 2. Desktop click pre-recheck (window swap / control disabled) & bounds check
+    class _MovingControl:
+        def __init__(self, enabled: bool = True) -> None:
+            self.element_info = SimpleNamespace(name="OK", control_type="Button", automation_id="ok")
+            self._enabled = enabled
+            self.invoked = False
+
+        def is_enabled(self) -> bool:
+            return self._enabled
+
+        def invoke(self) -> None:
+            self.invoked = True
+
+    ctrl = _MovingControl(enabled=False)
+
+    class _DeskWindow:
+        def __init__(self, handle: int, title: str = "Confirm Dialog") -> None:
+            self.handle = handle
+            self._title = title
+
+        def window_text(self) -> str:
+            return self._title
+
+        def is_visible(self) -> bool:
+            return True
+
+        def is_enabled(self) -> bool:
+            return True
+
+        def rectangle(self) -> Any:
+            return SimpleNamespace(left=100, top=100, right=400, bottom=300)
+
+        def descendants(self) -> list[Any]:
+            return [ctrl]
+
+    desktop_swapping = WindowsDesktopAdapter(
+        settings,
+        guard,
+        desktop_factory=lambda: SimpleNamespace(windows=lambda: [_DeskWindow(1)]),
+        mouse_click_fn=lambda **_kw: None,
+    )
+    with pytest.raises(DesktopAutomationError):
+        desktop_swapping.click_element("Confirm Dialog", "OK")
+    assert ctrl.invoked is False
+
+    ctrl._enabled = True
+    ok_desk = desktop_swapping.click_element("Confirm Dialog", "OK")
+    assert ok_desk["target_rechecked"] is True
+    assert ok_desk["verified_after"] is True
+    assert ctrl.invoked is True
+
+    # Coordinate click outside expected window bounds rejected before clicking
+    mouse_calls: list[Any] = []
+    coord_adapter = WindowsDesktopAdapter(
+        settings,
+        guard,
+        desktop_factory=lambda: SimpleNamespace(windows=lambda: [_DeskWindow(1)]),
+        mouse_click_fn=lambda **kw: mouse_calls.append(kw),
+    )
+    with pytest.raises(DesktopAutomationError):
+        coord_adapter.coordinate_click_fallback(10, 10, expected_window_title="Confirm Dialog")
+    assert mouse_calls == []
+
+    coord_ok = coord_adapter.coordinate_click_fallback(200, 200, expected_window_title="Confirm Dialog")
+    assert coord_ok["target_rechecked"] is True
+    assert coord_ok["verified_after"] is True
+    assert len(mouse_calls) == 1
