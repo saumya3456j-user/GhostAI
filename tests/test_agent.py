@@ -136,7 +136,11 @@ async def test_agent_simple_user_task(tmp_path: Path) -> None:
 
 async def test_agent_multistep_task_and_builtin_tools(tmp_path: Path) -> None:
     workspace = _setup_workspace(tmp_path)
-    settings = Settings(_env_file=None, ghost_allowed_roots=str(workspace))
+    settings = Settings(
+        _env_file=None,
+        ghost_allowed_roots=str(workspace),
+        ghost_allow_cloud_for_local_data=True,
+    )
     memory = MemoryStore(tmp_path / "ghost.db")
     tools = create_default_tool_registry(settings.allowed_roots)
 
@@ -223,7 +227,11 @@ async def test_agent_multistep_task_and_builtin_tools(tmp_path: Path) -> None:
 
 async def test_agent_tool_error_triggers_replanning_and_recovery(tmp_path: Path) -> None:
     workspace = _setup_workspace(tmp_path)
-    settings = Settings(_env_file=None, ghost_allowed_roots=str(workspace))
+    settings = Settings(
+        _env_file=None,
+        ghost_allowed_roots=str(workspace),
+        ghost_allow_cloud_for_local_data=True,
+    )
     memory = MemoryStore(tmp_path / "ghost.db")
     tools = create_default_tool_registry(settings.allowed_roots)
 

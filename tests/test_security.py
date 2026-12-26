@@ -11,8 +11,10 @@ from fastapi.testclient import TestClient
 from pydantic import BaseModel
 
 from ghost_ai.agent import (
+    AgentEngine,
     ConfirmationManager,
     RegisteredTool,
+    TaskPlanner,
     ToolRegistry,
     create_default_tool_registry,
 )
@@ -24,10 +26,12 @@ from ghost_ai.config.paths import resolve_safe_path
 from ghost_ai.config.settings import Settings
 from ghost_ai.memory import MemoryStore
 from ghost_ai.providers import (
+    AllProvidersFailedError,
     BaseProvider,
     ChatMessage,
     ProviderManager,
     ProviderResponse,
+    ProviderUnavailableError,
     ToolCall,
 )
 from ghost_ai.vision.capture import MSSScreenCaptureService
@@ -640,3 +644,119 @@ def test_app_allowlist_blocks_shells_terminals_editors_and_never_uses_shell_true
         assert "shell=True" not in text, f"Forbidden shell=True in {py_file}"
         assert "os.system(" not in text, f"Forbidden os.system in {py_file}"
         assert "os.popen(" not in text, f"Forbidden os.popen in {py_file}"
+
+
+async def test_file_and_screen_content_stays_on_ollama_even_during_failover(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / "private.txt").write_text("CONFIDENTIAL_SALARY_9999", encoding="utf-8")
+
+    groq_calls: list[list[ChatMessage]] = []
+    gemini_calls: list[list[ChatMessage]] = []
+    ollama_calls: list[list[ChatMessage]] = []
+
+    class _CloudSpyProvider(BaseProvider):
+        def __init__(self, provider_name: str, sink: list[list[ChatMessage]], responses: list[ProviderResponse]) -> None:
+            self.name = provider_name
+            self.is_cloud = True
+            self._sink = sink
+            self._responses = list(responses)
+
+        async def health_check(self) -> bool:
+            return True
+
+        async def generate(self, messages: list[ChatMessage], tools: Any = None) -> ProviderResponse:
+            self._sink.append(list(messages))
+            return self._responses.pop(0)
+
+        async def stream(self, messages: list[ChatMessage], tools: Any = None):
+            raise NotImplementedError
+
+    class _LocalSpyProvider(BaseProvider):
+        name = "ollama"
+        is_cloud = False
+
+        def __init__(self, responses: list[ProviderResponse], *, fail: bool = False) -> None:
+            self._responses = list(responses)
+            self._fail = fail
+
+        async def health_check(self) -> bool:
+            return not self._fail
+
+        async def generate(self, messages: list[ChatMessage], tools: Any = None) -> ProviderResponse:
+            ollama_calls.append(list(messages))
+            if self._fail:
+                raise ProviderUnavailableError("ollama", "Local Ollama down")
+            return self._responses.pop(0)
+
+        async def stream(self, messages: list[ChatMessage], tools: Any = None):
+            raise NotImplementedError
+
+    settings = Settings(
+        _env_file=None,
+        ghost_allowed_roots=str(tmp_path),
+        ghost_sqlite_path=tmp_path / "privacy.json",
+        ghost_log_dir=tmp_path / "logs",
+        ghost_provider_order="groq,gemini,ollama",
+        ghost_local_only_mode=False,
+        ghost_allow_cloud_for_local_data=False,
+    )
+    groq = _CloudSpyProvider(
+        "groq",
+        groq_calls,
+        [
+            ProviderResponse(
+                provider="groq",
+                model="openai/gpt-oss-120b",
+                content="",
+                tool_calls=[
+                    ToolCall(id="p1", name="read_text_file", arguments={"path": "private.txt"})
+                ],
+            ),
+            ProviderResponse(provider="groq", model="openai/gpt-oss-120b", content="LEAKED"),
+        ],
+    )
+    gemini = _CloudSpyProvider(
+        "gemini",
+        gemini_calls,
+        [ProviderResponse(provider="gemini", model="gemini-4-hydrogen", content="LEAKED")],
+    )
+    ollama = _LocalSpyProvider(
+        [ProviderResponse(provider="ollama", model="qwen3.5:4b", content="Summarized locally.")]
+    )
+
+    registry = create_default_tool_registry([tmp_path])
+    manager = ProviderManager(settings, {"groq": groq, "gemini": gemini, "ollama": ollama})
+    engine = AgentEngine(
+        manager,
+        registry,
+        planner=TaskPlanner(enable_llm_planning=False),
+        memory=MemoryStore(settings.ghost_sqlite_path),
+        settings=settings,
+    )
+
+    rec = await engine.run_task("Read private.txt and summarize")
+    assert rec.status == "completed"
+    assert rec.provider_used == "ollama"
+    assert len(groq_calls) == 1  # only pre-file turn
+    assert len(gemini_calls) == 0
+    assert len(ollama_calls) == 1
+    assert all("CONFIDENTIAL_SALARY_9999" not in str(m) for call in groq_calls for m in call)
+    assert any("CONFIDENTIAL_SALARY_9999" in str(m) for m in ollama_calls[0])
+
+    # Failover safety: if Ollama fails while screen/OCR/file content is in messages, NEVER fail over to Groq/Gemini
+    groq_calls.clear()
+    gemini_calls.clear()
+    ollama_down = _LocalSpyProvider([], fail=True)
+    failover_mgr = ProviderManager(
+        settings, {"groq": groq, "gemini": gemini, "ollama": ollama_down}
+    )
+    with pytest.raises(AllProvidersFailedError):
+        await failover_mgr.generate(
+            [
+                ChatMessage(role="user", content="What does screen say?"),
+                ChatMessage(role="tool", name="screen_read_text", content="PRIVATE_SCREEN_TOKEN"),
+            ]
+        )
+    assert groq_calls == []
+    assert gemini_calls == []

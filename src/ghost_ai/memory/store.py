@@ -57,6 +57,7 @@ class TaskRecord(BaseModel):
     conversation_id: str | None = None
     pending_confirmation: dict[str, Any] | None = None
     tainted: bool = False
+    has_local_sensitive_data: bool = False
     progress_message: str = "Queued"
     final_result: str | None = None
     error_message: str | None = None
@@ -211,6 +212,7 @@ class MemoryStore:
             conversation_id=record.conversation_id or f"conv-{record.task_id}",
             pending_confirmation=record.pending_confirmation,
             tainted=record.tainted,
+            has_local_sensitive_data=record.has_local_sensitive_data,
             created_at=ensure_utc(record.created_at),
             updated_at=ensure_utc(record.updated_at),
             completed_at=ensure_utc(record.completed_at) if record.completed_at else None,
@@ -229,6 +231,7 @@ class MemoryStore:
             conversation_id=doc.conversation_id,
             pending_confirmation=doc.pending_confirmation,
             tainted=doc.tainted,
+            has_local_sensitive_data=doc.has_local_sensitive_data,
             progress_message=doc.progress,
             final_result=doc.final_result,
             error_message=doc.error_message,

@@ -206,6 +206,8 @@ class TaskPlanner:
         error_message: str,
         available_tools: list[str],
         provider_manager: ProviderManager | None = None,
+        *,
+        local_only_sensitive: bool = False,
     ) -> TaskPlan:
         """Preserve completed steps and adapt remaining steps after a tool error."""
         plan.mark_step_status(failed_step.step_id, "failed", result_summary=error_message)
@@ -236,6 +238,7 @@ class TaskPlanner:
                 response = await provider_manager.generate(
                     [ChatMessage(role="system", content=prompt)],
                     tools=None,
+                    local_only_sensitive=local_only_sensitive,
                 )
                 new_steps = self._parse_steps_json(
                     response.content, available_tools, start_step_id=next_id

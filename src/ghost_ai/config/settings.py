@@ -178,6 +178,7 @@ class Settings(BaseSettings):
     ghost_ocr_engine: Literal["rapidocr"] = "rapidocr"
     ghost_vision_max_image_mb: float = Field(default=10.0, gt=0, le=50.0)
     ghost_vision_allow_cloud: bool = False
+    ghost_allow_cloud_for_local_data: bool = False
     ghost_vision_screenshot_dir: Path = Path("./data/automation/screenshots")
 
     @property

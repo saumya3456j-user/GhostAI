@@ -86,7 +86,10 @@ class VisionAnalyzer:
                 action="screen_analyze",
             )
 
-        candidates = self._providers.ordered_candidates(require_vision=True)
+        candidates = self._providers.ordered_candidates(
+            require_vision=True,
+            local_only_sensitive=(not allow_cloud),
+        )
         if not candidates:
             return None, None, None
 
@@ -107,6 +110,7 @@ class VisionAnalyzer:
                     )
                 ],
                 tools=None,
+                local_only_sensitive=(not allow_cloud),
             )
             return (
                 sanitize_error_message(response.content.strip()),

@@ -61,6 +61,23 @@ _UNTRUSTED_CONTENT_TOOLS = frozenset(
     }
 )
 
+_LOCAL_PRIVACY_TOOLS = frozenset(
+    {
+        "read_text_file",
+        "list_directory",
+        "search_files",
+        "desktop_read_ui",
+        "desktop_screenshot",
+        "application_get_window_info",
+        "screen_capture",
+        "screen_read_text",
+        "screen_detect_elements",
+        "screen_analyze",
+        "screen_get_info",
+        "screenshot_get",
+    }
+)
+
 
 def _format_tool_message_content(tool_name: str, result: ToolResult, *, cached: bool = False) -> str:
     serialized = json.dumps(result.model_dump(), default=str)
@@ -502,7 +519,11 @@ class AgentEngine:
                         if (provider_tools and consecutive_duplicate_turns < 2)
                         else None
                     )
-                    response = await self._provider_manager.generate(messages, tools=allow_tools)
+                    response = await self._provider_manager.generate(
+                        messages,
+                        tools=allow_tools,
+                        local_only_sensitive=record.has_local_sensitive_data,
+                    )
                     record.provider_used = response.provider
                     record.model_used = response.model
 
@@ -634,6 +655,8 @@ class AgentEngine:
                         completed_signatures[sig] = result
                         if tc.name in _UNTRUSTED_CONTENT_TOOLS:
                             record.tainted = True
+                        if tc.name in _LOCAL_PRIVACY_TOOLS:
+                            record.has_local_sensitive_data = True
                     else:
                         failure_counts[sig] = failure_counts.get(sig, 0) + 1
                         turn_had_failure = True
@@ -660,6 +683,7 @@ class AgentEngine:
                             last_error_msg,
                             tool_names,
                             self._provider_manager,
+                            local_only_sensitive=record.has_local_sensitive_data,
                         )
                     elif not all_duplicates_this_turn:
                         plan.mark_step_status(
@@ -685,7 +709,11 @@ class AgentEngine:
                     ),
                 )
             )
-            final_resp = await self._provider_manager.generate(messages, tools=None)
+            final_resp = await self._provider_manager.generate(
+                messages,
+                tools=None,
+                local_only_sensitive=record.has_local_sensitive_data,
+            )
             record.provider_used = final_resp.provider
             record.model_used = final_resp.model
             record.status = "failed"

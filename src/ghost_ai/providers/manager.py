@@ -102,10 +102,19 @@ class ProviderManager:
             )
         )
 
-    def ordered_candidates(self, *, require_vision: bool = False) -> list[str]:
-        """Return eligible provider names respecting local-only mode, vision privacy, and open circuits."""
+    def ordered_candidates(
+        self,
+        *,
+        require_vision: bool = False,
+        local_only_sensitive: bool = False,
+    ) -> list[str]:
+        """Return eligible provider names respecting local-only mode, privacy, and open circuits."""
         now = self._clock()
-        if self._settings.ghost_local_only_mode:
+        force_local_privacy = local_only_sensitive and not (
+            self._settings.ghost_allow_cloud_for_local_data
+            and not self._settings.ghost_local_only_mode
+        )
+        if self._settings.ghost_local_only_mode or force_local_privacy:
             if (
                 "ollama" in self._providers
                 and not self._circuits["ollama"].is_open(now)
@@ -202,14 +211,45 @@ class ProviderManager:
             )
         return statuses
 
+    @staticmethod
+    def _contains_sensitive_local_data(messages: list[ChatMessage]) -> bool:
+        sensitive_tools = (
+            "read_text_file",
+            "list_directory",
+            "search_files",
+            "screen_capture",
+            "screen_read_text",
+            "screen_detect_elements",
+            "screen_analyze",
+            "screen_get_info",
+            "screenshot_get",
+            "desktop_screenshot",
+            "desktop_read_ui",
+            "application_get_window_info",
+        )
+        for msg in messages:
+            if msg.role == "tool" and msg.name in sensitive_tools:
+                return True
+            if msg.content and any(
+                f'<untrusted_data source="{tool}"' in msg.content for tool in sensitive_tools
+            ):
+                return True
+        return False
+
     async def generate(
         self,
         messages: list[ChatMessage],
         tools: list[ToolDefinition | dict[str, Any]] | None = None,
+        *,
+        local_only_sensitive: bool = False,
     ) -> ProviderResponse:
         """Execute generation with automatic failover across priority providers."""
         has_images = any(bool(msg.images) for msg in messages)
-        candidates = self.ordered_candidates(require_vision=has_images)
+        needs_local_privacy = local_only_sensitive or self._contains_sensitive_local_data(messages)
+        candidates = self.ordered_candidates(
+            require_vision=has_images,
+            local_only_sensitive=needs_local_privacy,
+        )
         if has_images and not candidates:
             raise ProviderVisionUnsupportedError(
                 "manager",
@@ -246,10 +286,16 @@ class ProviderManager:
         self,
         messages: list[ChatMessage],
         tools: list[ToolDefinition | dict[str, Any]] | None = None,
+        *,
+        local_only_sensitive: bool = False,
     ) -> AsyncIterator[StreamChunk]:
         """Stream chunks with automatic failover before the first chunk is emitted."""
         has_images = any(bool(msg.images) for msg in messages)
-        candidates = self.ordered_candidates(require_vision=has_images)
+        needs_local_privacy = local_only_sensitive or self._contains_sensitive_local_data(messages)
+        candidates = self.ordered_candidates(
+            require_vision=has_images,
+            local_only_sensitive=needs_local_privacy,
+        )
         if has_images and not candidates:
             raise ProviderVisionUnsupportedError(
                 "manager",
