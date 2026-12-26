@@ -60,7 +60,7 @@ async def test_groq_generate_and_tool_call() -> None:
     async def fake_create(**kwargs: Any) -> Any:
         captured_kwargs.update(kwargs)
         return SimpleNamespace(
-            model="llama-3.3-70b-versatile",
+            model="openai/gpt-oss-120b",
             choices=[
                 SimpleNamespace(
                     finish_reason="tool_calls",
@@ -93,20 +93,24 @@ async def test_groq_generate_and_tool_call() -> None:
         tools=_sample_tools(),
     )
 
+    assert provider.supports_vision is False
     assert response.provider == "groq"
-    assert response.model == "llama-3.3-70b-versatile"
+    assert response.model == "openai/gpt-oss-120b"
     assert response.finish_reason == "tool_calls"
     assert len(response.tool_calls) == 1
     assert response.tool_calls[0].name == "get_time"
     assert response.tool_calls[0].arguments == {"tz": "Asia/Kolkata"}
     assert response.usage == {"prompt_tokens": 12, "completion_tokens": 8, "total_tokens": 20}
+    assert captured_kwargs["model"] == "openai/gpt-oss-120b"
+    assert captured_kwargs["max_completion_tokens"] == 4096
+    assert captured_kwargs["reasoning_effort"] == "low"
     assert captured_kwargs["tools"][0]["function"]["name"] == "get_time"
 
 
 async def test_groq_stream_text_and_tool_calls() -> None:
     chunks = [
         SimpleNamespace(
-            model="llama-3.3-70b-versatile",
+            model="openai/gpt-oss-120b",
             choices=[
                 SimpleNamespace(
                     finish_reason=None,
@@ -115,7 +119,7 @@ async def test_groq_stream_text_and_tool_calls() -> None:
             ],
         ),
         SimpleNamespace(
-            model="llama-3.3-70b-versatile",
+            model="openai/gpt-oss-120b",
             choices=[
                 SimpleNamespace(
                     finish_reason="stop",

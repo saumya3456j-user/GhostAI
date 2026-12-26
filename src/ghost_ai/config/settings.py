@@ -34,7 +34,9 @@ class Settings(BaseSettings):
 
     # Primary online provider: Groq
     groq_api_key: SecretStr | None = None
-    ghost_groq_model: str = "llama-3.3-70b-versatile"
+    ghost_groq_model: str = "openai/gpt-oss-120b"
+    ghost_groq_max_completion_tokens: int = Field(default=4096, ge=256, le=65536)
+    ghost_groq_reasoning_effort: Literal["low", "medium", "high"] | None = "low"
 
     # Secondary online provider: Google Gemini
     gemini_api_key: SecretStr | None = None

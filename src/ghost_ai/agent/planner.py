@@ -10,6 +10,7 @@ from ghost_ai.providers.base import ChatMessage, ProviderError
 from ghost_ai.providers.manager import ProviderManager
 
 _JSON_BLOCK_RE = re.compile(r"```(?:json)?\s*(.*?)```", re.DOTALL | re.IGNORECASE)
+_THINK_TAG_RE = re.compile(r"<(?:think|reasoning)>.*?</(?:think|reasoning)>", re.DOTALL | re.IGNORECASE)
 
 _TOOL_HINTS: tuple[tuple[tuple[str, ...], str], ...] = (
     (("time", "date", "clock", "today"), "get_current_time"),
@@ -108,6 +109,25 @@ class TaskPlanner:
         ]
         return TaskPlan(goal=goal, steps=steps)
 
+    def _extract_json_payload(self, raw_text: str) -> Any:
+        cleaned = _THINK_TAG_RE.sub("", raw_text).strip()
+        fenced = _JSON_BLOCK_RE.search(cleaned)
+        if fenced:
+            cleaned = fenced.group(1).strip()
+
+        try:
+            return json.loads(cleaned)
+        except json.JSONDecodeError:
+            decoder = json.JSONDecoder()
+            for idx, ch in enumerate(cleaned):
+                if ch in ("{", "["):
+                    try:
+                        parsed, _ = decoder.raw_decode(cleaned[idx:])
+                        return parsed
+                    except json.JSONDecodeError:
+                        continue
+            raise
+
     def _parse_steps_json(
         self,
         raw_text: str,
@@ -115,12 +135,7 @@ class TaskPlanner:
         *,
         start_step_id: int = 1,
     ) -> list[PlanStep]:
-        cleaned = raw_text.strip()
-        fenced = _JSON_BLOCK_RE.search(cleaned)
-        if fenced:
-            cleaned = fenced.group(1).strip()
-
-        parsed: Any = json.loads(cleaned)
+        parsed: Any = self._extract_json_payload(raw_text)
         if isinstance(parsed, dict):
             parsed = parsed.get("steps", [])
         if not isinstance(parsed, list) or not parsed:

@@ -185,6 +185,31 @@ class GroqProvider(BaseProvider):
         except (groq.GroqError, httpx.HTTPError, TimeoutError, OSError):
             return False
 
+    def _is_reasoning_model(self) -> bool:
+        model = self._settings.ghost_groq_model.lower()
+        return "gpt-oss" in model or "qwen3" in model
+
+    def _completion_kwargs(
+        self,
+        messages: list[ChatMessage],
+        tools: list[ToolDefinition | dict[str, Any]] | None,
+        *,
+        stream: bool,
+    ) -> dict[str, Any]:
+        kwargs: dict[str, Any] = {
+            "model": self._settings.ghost_groq_model,
+            "messages": self._build_messages(messages),
+            "stream": stream,
+            "max_completion_tokens": self._settings.ghost_groq_max_completion_tokens,
+        }
+        if self._is_reasoning_model() and self._settings.ghost_groq_reasoning_effort is not None:
+            kwargs["reasoning_effort"] = self._settings.ghost_groq_reasoning_effort
+        formatted_tools = self._build_tools(tools)
+        if formatted_tools:
+            kwargs["tools"] = formatted_tools
+            kwargs["tool_choice"] = "auto"
+        return kwargs
+
     async def generate(
         self,
         messages: list[ChatMessage],
@@ -192,15 +217,7 @@ class GroqProvider(BaseProvider):
     ) -> ProviderResponse:
         try:
             client = self._get_client()
-            kwargs: dict[str, Any] = {
-                "model": self._settings.ghost_groq_model,
-                "messages": self._build_messages(messages),
-                "stream": False,
-            }
-            formatted_tools = self._build_tools(tools)
-            if formatted_tools:
-                kwargs["tools"] = formatted_tools
-                kwargs["tool_choice"] = "auto"
+            kwargs = self._completion_kwargs(messages, tools, stream=False)
 
             completion = await asyncio.wait_for(
                 client.chat.completions.create(**kwargs),
@@ -247,15 +264,7 @@ class GroqProvider(BaseProvider):
     ) -> AsyncIterator[StreamChunk]:
         try:
             client = self._get_client()
-            kwargs: dict[str, Any] = {
-                "model": self._settings.ghost_groq_model,
-                "messages": self._build_messages(messages),
-                "stream": True,
-            }
-            formatted_tools = self._build_tools(tools)
-            if formatted_tools:
-                kwargs["tools"] = formatted_tools
-                kwargs["tool_choice"] = "auto"
+            kwargs = self._completion_kwargs(messages, tools, stream=True)
 
             stream_resp = await asyncio.wait_for(
                 client.chat.completions.create(**kwargs),

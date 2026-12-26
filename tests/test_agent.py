@@ -630,3 +630,20 @@ def test_fastapi_task_endpoints_background_and_foreground(tmp_path: Path) -> Non
         assert {"read_text_file", "browser_open", "browser_search", "application_open"}.issubset(
             tool_names
         )
+
+
+async def test_task_planner_parses_reasoning_model_output() -> None:
+    planner = TaskPlanner()
+    reasoning_output = (
+        "<think>First check time, then list directory.</think>\n"
+        "Here is your plan:\n"
+        '{"steps": [{"description": "Check UTC time", "tool_name": "get_current_time"}]}'
+        "\nHope that helps."
+    )
+    steps = planner._parse_steps_json(
+        reasoning_output,
+        ["get_current_time", "list_directory"],
+    )
+    assert len(steps) == 1
+    assert steps[0].description == "Check UTC time"
+    assert steps[0].tool_name == "get_current_time"
