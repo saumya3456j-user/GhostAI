@@ -6,9 +6,11 @@ import logging
 import uuid
 from typing import Any
 
+from ghost_ai.agent.confirmation import ConfirmationManager
 from ghost_ai.agent.planner import TaskPlan, TaskPlanner
 from ghost_ai.agent.tools import ToolRegistry, ToolResult
 from ghost_ai.config.settings import Settings
+from ghost_ai.db.models import sanitize_payload
 from ghost_ai.memory.store import (
     AuditLogEntry,
     MemoryStore,
@@ -47,15 +49,23 @@ class AgentEngine:
         planner: TaskPlanner | None = None,
         memory: MemoryStore | None = None,
         settings: Settings | None = None,
+        confirmation_manager: ConfirmationManager | None = None,
     ) -> None:
         self._provider_manager = provider_manager
         self._tools = tools
         self._planner = planner or TaskPlanner()
         self._memory = memory
         self._settings = settings or Settings(_env_file=None)
+        self._confirmation_manager = confirmation_manager or ConfirmationManager()
         self._running_tasks: dict[str, asyncio.Task[TaskRecord]] = {}
         self._in_memory_tasks: dict[str, TaskRecord] = {}
         self._cancelled_ids: set[str] = set()
+        self._pending_approval_ids: dict[str, str] = {}
+        self._resume_state: dict[str, dict[str, Any]] = {}
+
+    @property
+    def confirmation_manager(self) -> ConfirmationManager:
+        return self._confirmation_manager
 
     @property
     def tools(self) -> ToolRegistry:
@@ -192,8 +202,11 @@ class AgentEngine:
             return record
 
         record.status = "cancelled"
+        record.pending_confirmation = None
         record.progress_message = "Task cancelled by user"
         record.completed_at = utc_now_iso()
+        self._resume_state.pop(task_id, None)
+        self._pending_approval_ids.pop(task_id, None)
         await self._save_task(record)
         return record
 
@@ -208,10 +221,80 @@ class AgentEngine:
 
     async def _finalize_cancelled(self, record: TaskRecord) -> TaskRecord:
         record.status = "cancelled"
+        record.pending_confirmation = None
         record.progress_message = "Task cancelled by user"
         record.completed_at = utc_now_iso()
+        self._resume_state.pop(record.task_id, None)
+        self._pending_approval_ids.pop(record.task_id, None)
         await self._save_task(record)
         return record
+
+    async def confirm_pending_action(
+        self,
+        task_id: str,
+        *,
+        approve: bool,
+        background: bool = False,
+    ) -> TaskRecord | None:
+        """Approve or deny a pending confirmation-gated tool call for a paused task."""
+        record = await self.get_task(task_id)
+        if record is None:
+            return None
+        state = self._resume_state.pop(task_id, None)
+        if record.status != "waiting_confirmation" or state is None:
+            raise ValueError(f"Task '{task_id}' is not waiting for confirmation.")
+
+        pending_tc = state["pending_tool_call"]
+        record.pending_confirmation = None
+        if approve:
+            token = self._confirmation_manager.issue_approval(
+                task_id,
+                pending_tc.name,
+                pending_tc.arguments,
+                risk_level=state.get("pending_risk_level", "high"),
+            )
+            self._pending_approval_ids[task_id] = token.approval_id
+            record.status = "running"
+            record.progress_message = f"Confirmed '{pending_tc.name}', resuming execution"
+            pre_injected_denial = None
+            batch = [pending_tc, *state.get("remaining_tool_calls", [])]
+        else:
+            denied_result = ToolResult(
+                tool_name=pending_tc.name,
+                ok=False,
+                error=f"User denied confirmation for '{pending_tc.name}'.",
+                status="denied",
+                duration_ms=0,
+            )
+            record.status = "running"
+            record.progress_message = f"Denied '{pending_tc.name}', resuming execution"
+            pre_injected_denial = (pending_tc, denied_result)
+            batch = list(state.get("remaining_tool_calls", []))
+
+        await self._save_task(record)
+        coro = self._execute_loop(
+            record,
+            plan=state["plan"],
+            messages=state["messages"],
+            start_iteration=state["iteration"],
+            completed_signatures=state["completed_signatures"],
+            failure_counts=state["failure_counts"],
+            consecutive_duplicate_turns=state["consecutive_duplicate_turns"],
+            initial_batch=batch,
+            initial_iteration_state={
+                "active_step": state.get("active_step"),
+                "all_duplicates_this_turn": state.get("all_duplicates_this_turn", True),
+                "turn_had_failure": state.get("turn_had_failure", False),
+                "last_error_msg": state.get("last_error_msg", ""),
+                "pre_injected_denial": pre_injected_denial,
+            },
+        )
+        if background:
+            bg_task = asyncio.create_task(coro, name=f"ghost-ai-task-{task_id}")
+            self._running_tasks[task_id] = bg_task
+            bg_task.add_done_callback(lambda _t: self._running_tasks.pop(task_id, None))
+            return record
+        return await coro
 
     async def _execute_task(
         self,
@@ -220,9 +303,11 @@ class AgentEngine:
         confirm_sensitive: bool,
     ) -> TaskRecord:
         task_id = record.task_id
-        max_iterations = self._settings.ghost_agent_max_iterations
-        tool_timeout = self._settings.ghost_agent_tool_timeout_seconds
-        provider_tools = self._tools.to_provider_tools()
+        if confirm_sensitive:
+            logger.warning(
+                "Ignoring client confirm_sensitive=True bypass on task %s; explicit backend confirmation is required.",
+                task_id,
+            )
         tool_names = self._tools.list_names()
 
         try:
@@ -258,58 +343,142 @@ class AgentEngine:
             record.progress_message = "Executing planned steps"
             await self._save_task(record)
 
-            completed_signatures: dict[str, ToolResult] = {}
-            failure_counts: dict[str, int] = {}
-            consecutive_duplicate_turns = 0
+            return await self._execute_loop(
+                record,
+                plan=plan,
+                messages=messages,
+                start_iteration=1,
+                completed_signatures={},
+                failure_counts={},
+                consecutive_duplicate_turns=0,
+            )
+        except asyncio.CancelledError:
+            return await self._finalize_cancelled(record)
+        except ProviderError as exc:
+            record.status = "failed"
+            record.error_message = sanitize_error_message(exc.message)
+            record.progress_message = "Provider failure"
+            record.completed_at = utc_now_iso()
+            await self._save_task(record)
+            return record
+        except Exception as exc:
+            logger.exception("Unexpected AgentEngine error for task %s", task_id)
+            record.status = "failed"
+            record.error_message = sanitize_error_message(str(exc))
+            record.progress_message = "Unexpected error"
+            record.completed_at = utc_now_iso()
+            await self._save_task(record)
+            return record
 
+    async def _execute_loop(
+        self,
+        record: TaskRecord,
+        *,
+        plan: TaskPlan,
+        messages: list[ChatMessage],
+        start_iteration: int,
+        completed_signatures: dict[str, ToolResult],
+        failure_counts: dict[str, int],
+        consecutive_duplicate_turns: int,
+        initial_batch: list[Any] | None = None,
+        initial_iteration_state: dict[str, Any] | None = None,
+    ) -> TaskRecord:
+        task_id = record.task_id
+        max_iterations = self._settings.ghost_agent_max_iterations
+        tool_timeout = self._settings.ghost_agent_tool_timeout_seconds
+        provider_tools = self._tools.to_provider_tools()
+        tool_names = self._tools.list_names()
+
+        try:
             # Phase 2: Controlled Agent Execution Loop
-            for iteration in range(1, max_iterations + 1):
+            for iteration in range(start_iteration, max_iterations + 1):
                 if self._is_cancelled(task_id):
                     return await self._finalize_cancelled(record)
 
-                active_step = plan.next_pending_step()
-                if active_step is not None:
-                    plan.mark_step_status(active_step.step_id, "in_progress")
-                    record.planned_steps = [s.model_dump() for s in plan.steps]
-                    record.progress_message = (
-                        f"Step {active_step.step_id}/{len(plan.steps)}: {active_step.description}"
+                if iteration == start_iteration and initial_iteration_state is not None:
+                    active_step = initial_iteration_state.get("active_step")
+                    all_duplicates_this_turn = initial_iteration_state.get(
+                        "all_duplicates_this_turn", True
                     )
-                    await self._save_task(record)
+                    turn_had_failure = initial_iteration_state.get("turn_had_failure", False)
+                    last_error_msg = initial_iteration_state.get("last_error_msg", "")
+                    pre_denial = initial_iteration_state.get("pre_injected_denial")
+                    if pre_denial is not None:
+                        denied_tc, denied_result = pre_denial
+                        await self._record_audit(task_id, denied_tc.name, denied_tc.arguments, denied_result)
+                        record.tool_calls.append(
+                            ToolExecutionRecord(
+                                tool_name=denied_tc.name,
+                                arguments=denied_tc.arguments,
+                                ok=False,
+                                output=None,
+                                error=denied_result.error,
+                                duration_ms=0,
+                            )
+                        )
+                        sig = _tool_signature(denied_tc.name, denied_tc.arguments)
+                        failure_counts[sig] = failure_counts.get(sig, 0) + 1
+                        all_duplicates_this_turn = False
+                        turn_had_failure = True
+                        last_error_msg = denied_result.error or "Confirmation denied"
+                        messages.append(
+                            ChatMessage(
+                                role="tool",
+                                name=denied_tc.name,
+                                tool_call_id=denied_tc.id,
+                                content=json.dumps(denied_result.model_dump(), default=str),
+                            )
+                        )
+                    tool_calls_batch = list(initial_batch or [])
+                else:
+                    active_step = plan.next_pending_step()
+                    if active_step is not None:
+                        plan.mark_step_status(active_step.step_id, "in_progress")
+                        record.planned_steps = [s.model_dump() for s in plan.steps]
+                        record.progress_message = (
+                            f"Step {active_step.step_id}/{len(plan.steps)}: {active_step.description}"
+                        )
+                        await self._save_task(record)
 
-                # If model repeatedly attempts already-completed tools, force final synthesis.
-                allow_tools = provider_tools if (provider_tools and consecutive_duplicate_turns < 2) else None
-                response = await self._provider_manager.generate(messages, tools=allow_tools)
-                record.provider_used = response.provider
-                record.model_used = response.model
+                    # If model repeatedly attempts already-completed tools, force final synthesis.
+                    allow_tools = (
+                        provider_tools
+                        if (provider_tools and consecutive_duplicate_turns < 2)
+                        else None
+                    )
+                    response = await self._provider_manager.generate(messages, tools=allow_tools)
+                    record.provider_used = response.provider
+                    record.model_used = response.model
 
-                if self._is_cancelled(task_id):
-                    return await self._finalize_cancelled(record)
+                    if self._is_cancelled(task_id):
+                        return await self._finalize_cancelled(record)
 
-                assistant_msg = ChatMessage(
-                    role="assistant",
-                    content=response.content,
-                    tool_calls=response.tool_calls,
-                )
-                messages.append(assistant_msg)
-                record.messages = list(messages)
+                    assistant_msg = ChatMessage(
+                        role="assistant",
+                        content=response.content,
+                        tool_calls=response.tool_calls,
+                    )
+                    messages.append(assistant_msg)
+                    record.messages = list(messages)
 
-                if not response.tool_calls:
-                    for step in plan.steps:
-                        if step.status in ("in_progress", "pending"):
-                            step.status = "completed"
-                    record.planned_steps = [s.model_dump() for s in plan.steps]
-                    record.status = "completed"
-                    record.final_result = response.content.strip() or "Task completed."
-                    record.progress_message = "Completed"
-                    record.completed_at = utc_now_iso()
-                    await self._save_task(record)
-                    return record
+                    if not response.tool_calls:
+                        for step in plan.steps:
+                            if step.status in ("in_progress", "pending"):
+                                step.status = "completed"
+                        record.planned_steps = [s.model_dump() for s in plan.steps]
+                        record.status = "completed"
+                        record.final_result = response.content.strip() or "Task completed."
+                        record.progress_message = "Completed"
+                        record.completed_at = utc_now_iso()
+                        await self._save_task(record)
+                        return record
 
-                all_duplicates_this_turn = True
-                turn_had_failure = False
-                last_error_msg = ""
+                    tool_calls_batch = list(response.tool_calls)
+                    all_duplicates_this_turn = True
+                    turn_had_failure = False
+                    last_error_msg = ""
 
-                for tc in response.tool_calls:
+                for idx, tc in enumerate(tool_calls_batch):
                     if self._is_cancelled(task_id):
                         return await self._finalize_cancelled(record)
 
@@ -347,13 +516,50 @@ class AgentEngine:
                         continue
 
                     all_duplicates_this_turn = False
+                    approval_id = self._pending_approval_ids.pop(task_id, None)
                     result = await self._tools.execute(
                         tc.name,
                         tc.arguments,
                         timeout_seconds=tool_timeout,
-                        confirmed=confirm_sensitive,
+                        confirmed=False,
+                        approval_id=approval_id,
+                        task_id=task_id,
+                        confirmation_manager=self._confirmation_manager,
                     )
                     await self._record_audit(task_id, tc.name, tc.arguments, result)
+
+                    if result.status == "confirmation_required":
+                        tool_meta = self._tools.get(tc.name)
+                        risk_level = tool_meta.risk_level if tool_meta is not None else "high"
+                        self._resume_state[task_id] = {
+                            "plan": plan,
+                            "messages": list(messages),
+                            "iteration": iteration,
+                            "pending_tool_call": tc,
+                            "remaining_tool_calls": tool_calls_batch[idx + 1 :],
+                            "completed_signatures": completed_signatures,
+                            "failure_counts": failure_counts,
+                            "consecutive_duplicate_turns": consecutive_duplicate_turns,
+                            "active_step": active_step,
+                            "all_duplicates_this_turn": all_duplicates_this_turn,
+                            "turn_had_failure": turn_had_failure,
+                            "last_error_msg": last_error_msg,
+                            "pending_risk_level": risk_level,
+                        }
+                        record.status = "waiting_confirmation"
+                        record.pending_confirmation = {
+                            "task_id": task_id,
+                            "tool_name": tc.name,
+                            "arguments": sanitize_payload(tc.arguments),
+                            "risk_level": risk_level,
+                            "reason": result.error or f"Confirmation required for '{tc.name}'",
+                            "created_at": utc_now_iso(),
+                        }
+                        record.progress_message = (
+                            f"Waiting for user confirmation to run '{tc.name}'"
+                        )
+                        await self._save_task(record)
+                        return record
 
                     record.tool_calls.append(
                         ToolExecutionRecord(

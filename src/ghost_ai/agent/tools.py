@@ -5,10 +5,11 @@ import inspect
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, ValidationError
 
+from ghost_ai.agent.confirmation import ConfirmationManager
 from ghost_ai.providers.base import ToolDefinition
 
 
@@ -35,6 +36,7 @@ class RegisteredTool:
         default_factory=lambda: {"type": "object", "properties": {}}
     )
     requires_confirmation: bool = True
+    risk_level: Literal["low", "medium", "high"] = "high"
     timeout_seconds: float | None = None
 
     def resolved_schema(self) -> dict[str, Any]:
@@ -86,8 +88,12 @@ class ToolRegistry:
         *,
         timeout_seconds: float = 10.0,
         confirmed: bool = False,
+        approval_id: str | None = None,
+        task_id: str = "direct",
+        confirmation_manager: ConfirmationManager | None = None,
+        require_confirmation_override: bool = False,
     ) -> ToolResult:
-        """Validate inputs, enforce confirmation & timeout, and execute a tool."""
+        """Validate inputs, enforce backend confirmation & timeout, and execute a tool."""
         started = time.perf_counter()
         raw_args = arguments or {}
         tool = self._tools.get(name)
@@ -97,15 +103,6 @@ class ToolRegistry:
                 ok=False,
                 error=f"Unknown tool '{name}'.",
                 status="error",
-                duration_ms=int((time.perf_counter() - started) * 1000),
-            )
-
-        if tool.requires_confirmation and not confirmed:
-            return ToolResult(
-                tool_name=name,
-                ok=False,
-                error=f"Confirmation required before executing sensitive tool '{name}'.",
-                status="confirmation_required",
                 duration_ms=int((time.perf_counter() - started) * 1000),
             )
 
@@ -132,6 +129,32 @@ class ToolRegistry:
                 status="error",
                 duration_ms=int((time.perf_counter() - started) * 1000),
             )
+
+        needs_confirmation = tool.requires_confirmation or require_confirmation_override
+        if needs_confirmation:
+            if confirmation_manager is not None:
+                approved, reason = confirmation_manager.consume_approval(
+                    approval_id,
+                    task_id=task_id,
+                    tool_name=name,
+                    arguments=raw_args,
+                )
+                if not approved:
+                    return ToolResult(
+                        tool_name=name,
+                        ok=False,
+                        error=f"Confirmation required before executing '{name}': {reason}",
+                        status="confirmation_required",
+                        duration_ms=int((time.perf_counter() - started) * 1000),
+                    )
+            elif not confirmed:
+                return ToolResult(
+                    tool_name=name,
+                    ok=False,
+                    error=f"Confirmation required before executing sensitive tool '{name}'.",
+                    status="confirmation_required",
+                    duration_ms=int((time.perf_counter() - started) * 1000),
+                )
 
         from ghost_ai.automation.errors import AutomationError
 

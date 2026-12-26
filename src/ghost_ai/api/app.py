@@ -37,6 +37,13 @@ class TaskSubmitRequest(BaseModel):
     confirm_sensitive: bool = False
 
 
+class TaskConfirmRequest(BaseModel):
+    """Explicit user confirmation decision for a paused sensitive tool action."""
+
+    approve: bool
+    background: bool = False
+
+
 class TaskStatusResponse(BaseModel):
     """Non-secret task status and progress snapshot."""
 
@@ -46,6 +53,7 @@ class TaskStatusResponse(BaseModel):
     progress_message: str
     planned_steps: list[dict[str, Any]]
     tool_calls_count: int
+    pending_confirmation: dict[str, Any] | None = None
     provider_used: str | None = None
     model_used: str | None = None
     created_at: str
@@ -128,6 +136,7 @@ def _to_status_response(record: TaskRecord) -> TaskStatusResponse:
         progress_message=record.progress_message,
         planned_steps=record.planned_steps,
         tool_calls_count=len(record.tool_calls),
+        pending_confirmation=record.pending_confirmation,
         provider_used=record.provider_used,
         model_used=record.model_used,
         created_at=record.created_at,
@@ -382,6 +391,33 @@ def create_app(
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail=f"Task '{task_id}' not found.",
             )
+        return _to_status_response(record)
+
+    @app.post("/tasks/{task_id}/confirm", response_model=TaskStatusResponse)
+    async def confirm_task_action(
+        task_id: str,
+        payload: TaskConfirmRequest,
+        response: Response,
+    ) -> TaskStatusResponse:
+        try:
+            record = await engine.confirm_pending_action(
+                task_id,
+                approve=payload.approve,
+                background=payload.background,
+            )
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=str(exc),
+            ) from exc
+        if record is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Task '{task_id}' not found.",
+            )
+        response.status_code = (
+            status.HTTP_202_ACCEPTED if payload.background else status.HTTP_200_OK
+        )
         return _to_status_response(record)
 
     return app

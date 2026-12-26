@@ -136,6 +136,7 @@ def register_automation_tools(
                 args_model=args_model,
                 handler=handler,
                 requires_confirmation=requires_confirmation,
+                risk_level=risk_level,
                 timeout_seconds=timeout_seconds,
             )
         )

@@ -55,6 +55,7 @@ class TaskRecord(BaseModel):
     provider_used: str | None = None
     model_used: str | None = None
     conversation_id: str | None = None
+    pending_confirmation: dict[str, Any] | None = None
     progress_message: str = "Queued"
     final_result: str | None = None
     error_message: str | None = None
@@ -207,6 +208,7 @@ class MemoryStore:
             provider=record.provider_used,
             model=record.model_used,
             conversation_id=record.conversation_id or f"conv-{record.task_id}",
+            pending_confirmation=record.pending_confirmation,
             created_at=ensure_utc(record.created_at),
             updated_at=ensure_utc(record.updated_at),
             completed_at=ensure_utc(record.completed_at) if record.completed_at else None,
@@ -223,6 +225,7 @@ class MemoryStore:
             provider_used=doc.provider,
             model_used=doc.model,
             conversation_id=doc.conversation_id,
+            pending_confirmation=doc.pending_confirmation,
             progress_message=doc.progress,
             final_result=doc.final_result,
             error_message=doc.error_message,

@@ -240,6 +240,7 @@ def register_vision_tools(
                 args_model=model_cls,
                 handler=handler,
                 requires_confirmation=False,
+                risk_level="low",
                 timeout_seconds=timeout_seconds,
             )
         )

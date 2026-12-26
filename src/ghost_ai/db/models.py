@@ -79,6 +79,7 @@ class TaskDocument(BaseModel):
     provider: str | None = None
     model: str | None = None
     conversation_id: str | None = None
+    pending_confirmation: dict[str, Any] | None = None
     created_at: datetime = Field(default_factory=utc_now)
     updated_at: datetime = Field(default_factory=utc_now)
     completed_at: datetime | None = None

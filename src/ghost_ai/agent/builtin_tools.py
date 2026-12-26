@@ -254,6 +254,7 @@ def create_default_tool_registry(
             args_model=GetCurrentTimeArgs,
             handler=get_current_time,
             requires_confirmation=False,
+            risk_level="low",
         )
     )
     registry.register(
@@ -263,6 +264,7 @@ def create_default_tool_registry(
             args_model=GetSystemInfoArgs,
             handler=get_system_information,
             requires_confirmation=False,
+            risk_level="low",
         )
     )
     registry.register(
@@ -272,6 +274,7 @@ def create_default_tool_registry(
             args_model=ListDirectoryArgs,
             handler=list_directory,
             requires_confirmation=False,
+            risk_level="low",
         )
     )
     registry.register(
@@ -281,6 +284,7 @@ def create_default_tool_registry(
             args_model=SearchFilesArgs,
             handler=search_files,
             requires_confirmation=False,
+            risk_level="low",
         )
     )
     registry.register(
@@ -290,6 +294,7 @@ def create_default_tool_registry(
             args_model=ReadTextFileArgs,
             handler=read_text_file,
             requires_confirmation=False,
+            risk_level="low",
         )
     )
     return registry
