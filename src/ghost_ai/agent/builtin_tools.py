@@ -13,6 +13,15 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from pydantic import BaseModel, ConfigDict, Field
 
 from ghost_ai.agent.tools import RegisteredTool, ToolRegistry
+from ghost_ai.config.paths import (
+    is_blocked_secret_file as _is_blocked_secret_file,
+)
+from ghost_ai.config.paths import (
+    is_path_within_roots,
+)
+from ghost_ai.config.paths import (
+    resolve_safe_path as _resolve_safe_path,
+)
 
 _SKIP_SEARCH_DIRS = {".venv", "venv", ".git", "__pycache__", ".pytest_cache", ".ruff_cache"}
 
@@ -67,32 +76,6 @@ class ReadTextFileArgs(_StrictArgsModel):
         description="Path to a UTF-8 text file inside an approved directory.",
     )
     max_chars: int = Field(default=8000, ge=1, le=65536)
-
-
-def _is_blocked_secret_file(path: Path) -> bool:
-    name = path.name.lower()
-    return name == ".env" or (name.startswith(".env.") and name != ".env.example")
-
-
-def _resolve_safe_path(raw_path: str, allowed_roots: list[Path]) -> Path:
-    if not allowed_roots:
-        raise PermissionError("No approved directories are configured.")
-
-    resolved_roots = [root.resolve() for root in allowed_roots]
-    candidate = Path(raw_path).expanduser()
-    if not candidate.is_absolute():
-        candidate = resolved_roots[0] / candidate
-    resolved = candidate.resolve()
-
-    if not any(resolved.is_relative_to(root) for root in resolved_roots):
-        raise PermissionError(
-            f"Access denied: '{raw_path}' is outside approved directories."
-        )
-    if _is_blocked_secret_file(resolved):
-        raise PermissionError(
-            f"Access denied: '{resolved.name}' is protected and cannot be read."
-        )
-    return resolved
 
 
 def _windows_ram_mb() -> int | None:
@@ -176,6 +159,8 @@ def create_default_tool_registry(
 
         entries: list[dict[str, Any]] = []
         for entry in sorted(target.iterdir(), key=lambda p: (not p.is_dir(), p.name.lower())):
+            if not is_path_within_roots(entry, resolved_roots):
+                continue
             if _is_blocked_secret_file(entry):
                 continue
             entries.append(
@@ -205,6 +190,8 @@ def create_default_tool_registry(
         for match in base_dir.rglob(args.pattern):
             rel_parts = set(match.relative_to(base_dir).parts)
             if rel_parts & _SKIP_SEARCH_DIRS:
+                continue
+            if not is_path_within_roots(match, resolved_roots):
                 continue
             if _is_blocked_secret_file(match):
                 continue

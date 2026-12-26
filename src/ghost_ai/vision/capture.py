@@ -17,6 +17,7 @@ from PIL import Image, UnidentifiedImageError
 from ghost_ai.automation.browser import PlaywrightBrowserAdapter
 from ghost_ai.automation.errors import AutomationError
 from ghost_ai.automation.permissions import AutomationPermissionGuard
+from ghost_ai.config.paths import resolve_safe_output_path
 from ghost_ai.config.settings import Settings
 from ghost_ai.memory.store import MemoryStore, ScreenshotMetadataEntry
 from ghost_ai.vision.base import ScreenCaptureService
@@ -75,23 +76,16 @@ class MSSScreenCaptureService(ScreenCaptureService):
         chosen = filename or (
             f"vision_{datetime.now(UTC).strftime('%Y%m%d_%H%M%S_%f')}.png"
         )
-        clean_name = Path(chosen).name
-        if not clean_name or clean_name in (".", ".."):
-            raise VisionPermissionError(f"Invalid screenshot filename '{chosen}'.")
-        if not clean_name.lower().endswith(".png"):
-            clean_name = f"{clean_name}.png"
-
-        target_dir = self._settings.ghost_vision_screenshot_dir.expanduser().resolve()
-        allowed_roots = [root.resolve() for root in self._settings.allowed_roots]
-        if not any(target_dir.is_relative_to(root) for root in allowed_roots):
-            raise VisionPermissionError(
-                f"Screenshot directory '{target_dir}' is outside approved roots."
+        if not chosen.lower().endswith(".png"):
+            chosen = f"{chosen}.png"
+        try:
+            return resolve_safe_output_path(
+                chosen,
+                self._settings.ghost_vision_screenshot_dir,
+                self._settings.allowed_roots,
             )
-        target_dir.mkdir(parents=True, exist_ok=True)
-        resolved = (target_dir / clean_name).resolve()
-        if not resolved.is_relative_to(target_dir):
-            raise VisionPermissionError(f"Path traversal blocked for '{chosen}'.")
-        return resolved
+        except PermissionError as exc:
+            raise VisionPermissionError(str(exc), action="screen_capture") from exc
 
     def _validate_image_bytes(self, png_bytes: bytes) -> tuple[int, int, int]:
         size_bytes = len(png_bytes)

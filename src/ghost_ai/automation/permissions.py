@@ -11,34 +11,12 @@ from ghost_ai.automation.errors import (
     AutomationPermissionError,
     automation_logger,
 )
-from ghost_ai.config.settings import Settings
+from ghost_ai.config.paths import resolve_safe_output_path
+from ghost_ai.config.settings import BLOCKED_EXECUTABLES, Settings
 
 RiskLevel = Literal["low", "medium", "high"]
 
-_BLOCKED_EXECUTABLES = frozenset(
-    {
-        "cmd",
-        "cmd.exe",
-        "powershell",
-        "powershell.exe",
-        "pwsh",
-        "pwsh.exe",
-        "wt",
-        "wt.exe",
-        "bash",
-        "bash.exe",
-        "sh",
-        "python",
-        "python.exe",
-        "regedit",
-        "regedit.exe",
-        "reg",
-        "reg.exe",
-        "taskkill",
-        "taskkill.exe",
-        "format",
-    }
-)
+_BLOCKED_EXECUTABLES = BLOCKED_EXECUTABLES
 
 
 class ActionPermissionPolicy(BaseModel):
@@ -291,35 +269,26 @@ class AutomationPermissionGuard:
         subdir: str,
     ) -> Path:
         """Resolve a safe output path inside the approved automation directory and allowed roots."""
-        clean_name = Path(raw_filename).name
-        if not clean_name or clean_name in (".", ".."):
-            raise AutomationPermissionError(
-                f"Invalid output filename '{raw_filename}'.",
-                action="path_validation",
+        base_dir = self._settings.ghost_automation_dir.expanduser() / subdir
+        try:
+            return resolve_safe_output_path(
+                raw_filename,
+                base_dir,
+                self._settings.allowed_roots,
             )
-
-        base_dir = self._settings.ghost_automation_dir.expanduser().resolve() / subdir
-        allowed_roots = [root.resolve() for root in self._settings.allowed_roots]
-        if not any(base_dir.is_relative_to(root) for root in allowed_roots):
-            raise AutomationPermissionError(
-                f"Automation output directory '{base_dir}' is outside approved roots.",
-                action="path_validation",
-            )
-
-        base_dir.mkdir(parents=True, exist_ok=True)
-        resolved = (base_dir / clean_name).resolve()
-        if not resolved.is_relative_to(base_dir):
-            raise AutomationPermissionError(
-                f"Path traversal blocked for '{raw_filename}'.",
-                action="path_validation",
-            )
-        return resolved
+        except PermissionError as exc:
+            raise AutomationPermissionError(str(exc), action="path_validation") from exc
 
     def validate_approved_app(self, app_name: str) -> str:
-        """Ensure only explicitly approved non-shell applications can be launched."""
+        """Ensure only explicitly approved non-shell, non-editor applications can be launched."""
         normalized = app_name.strip().lower()
         if not normalized:
             raise AutomationPermissionError("Application name cannot be empty.", action="application_open")
+        if "/" in normalized or "\\" in normalized or " " in normalized:
+            raise AutomationPermissionError(
+                f"Application '{app_name}' must be a bare executable name without paths or arguments.",
+                action="application_open",
+            )
 
         stem = Path(normalized).stem
         if normalized in _BLOCKED_EXECUTABLES or stem in _BLOCKED_EXECUTABLES:

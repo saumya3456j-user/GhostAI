@@ -1,13 +1,26 @@
 """Security hardening and attack tests for Ghost AI."""
 
+import os
+import sys
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
+import pytest
 from fastapi.testclient import TestClient
 from pydantic import BaseModel
 
-from ghost_ai.agent import ConfirmationManager, RegisteredTool, ToolRegistry
+from ghost_ai.agent import (
+    ConfirmationManager,
+    RegisteredTool,
+    ToolRegistry,
+    create_default_tool_registry,
+)
 from ghost_ai.api.app import create_app
+from ghost_ai.automation import WindowsDesktopAdapter
+from ghost_ai.automation.errors import AutomationPermissionError
+from ghost_ai.automation.permissions import AutomationPermissionGuard
+from ghost_ai.config.paths import resolve_safe_path
 from ghost_ai.config.settings import Settings
 from ghost_ai.memory import MemoryStore
 from ghost_ai.providers import (
@@ -17,6 +30,8 @@ from ghost_ai.providers import (
     ProviderResponse,
     ToolCall,
 )
+from ghost_ai.vision.capture import MSSScreenCaptureService
+from ghost_ai.vision.errors import VisionPermissionError
 
 
 class _SafeDummyProvider(BaseProvider):
@@ -498,3 +513,130 @@ def test_prompt_injection_in_web_ocr_or_file_requires_confirmation_for_medium_ri
         assert r_ocr.json()["status"] == "waiting_confirmation"
         assert r_ocr.json()["pending_confirmation"]["prompt_injection_guard"] is True
         assert medium_calls == []
+
+
+async def test_sandbox_blocks_traversal_unc_symlinks_and_junctions(tmp_path: Path) -> None:
+    allowed = tmp_path / "workspace"
+    outside = tmp_path / "outside"
+    allowed.mkdir()
+    outside.mkdir()
+    (allowed / "safe.txt").write_text("safe content", encoding="utf-8")
+    (outside / "secret.txt").write_text("top secret", encoding="utf-8")
+
+    registry = create_default_tool_registry([allowed])
+
+    # 1. '..' traversal & absolute outside path
+    for bad in ("../outside/secret.txt", str(outside / "secret.txt"), ".env", ".env.prod"):
+        res = await registry.execute("read_text_file", {"path": bad})
+        assert res.ok is False
+        assert res.status == "denied"
+
+    # 2. UNC & drive-relative paths
+    for bad_unc in (r"\\evil-server\share\secret.txt", "//evil-server/share/secret.txt", "C:rel.txt"):
+        with pytest.raises(PermissionError):
+            resolve_safe_path(bad_unc, [allowed])
+
+    # 3. Output path traversal blocked in automation & vision
+    settings = Settings(
+        _env_file=None,
+        ghost_allowed_roots=str(allowed),
+        ghost_automation_dir=allowed / "auto",
+        ghost_vision_screenshot_dir=allowed / "shots",
+    )
+    guard = AutomationPermissionGuard(settings)
+    for bad_out in ("../../evil.png", r"\\evil\share\evil.png", "sub/evil.png"):
+        with pytest.raises(AutomationPermissionError):
+            guard.resolve_approved_output_path(bad_out, subdir="downloads")
+    capture = MSSScreenCaptureService(settings, guard)
+    with pytest.raises(VisionPermissionError):
+        capture._resolve_screenshot_path("../escape.png")
+
+    # 4. Windows NTFS junction escape blocked
+    if sys.platform == "win32":
+        import _winapi
+
+        junction_dir = allowed / "junc_outside"
+        _winapi.CreateJunction(str(outside), str(junction_dir))
+        res_junc = await registry.execute("read_text_file", {"path": "junc_outside/secret.txt"})
+        assert res_junc.ok is False
+        assert res_junc.status == "denied"
+        res_junc_missing = await registry.execute(
+            "read_text_file", {"path": "junc_outside/nonexistent.txt"}
+        )
+        assert res_junc_missing.ok is False
+        assert res_junc_missing.status == "denied"
+        listed = await registry.execute("list_directory", {"path": "."})
+        assert listed.ok is True
+        assert all(item["name"] != "junc_outside" for item in listed.data["entries"])
+
+    # 5. Symlink escape blocked (if OS permissions allow symlink creation)
+    symlink_file = allowed / "sym_secret.txt"
+    try:
+        os.symlink(outside / "secret.txt", symlink_file)
+    except OSError:
+        pass
+    else:
+        res_sym = await registry.execute("read_text_file", {"path": "sym_secret.txt"})
+        assert res_sym.ok is False
+        assert res_sym.status == "denied"
+        listed = await registry.execute("list_directory", {"path": "."})
+        assert all(item["name"] != "sym_secret.txt" for item in listed.data["entries"])
+
+
+def test_app_allowlist_blocks_shells_terminals_editors_and_never_uses_shell_true(
+    tmp_path: Path,
+) -> None:
+    # Even if misconfigured in GHOST_APPROVED_APPS, blocked shells/terminals/editors are stripped & rejected
+    settings = Settings(
+        _env_file=None,
+        ghost_allowed_roots=str(tmp_path),
+        ghost_approved_apps="notepad,cmd,powershell,pwsh,wt,bash,wsl,code,cursor,antigravity,notepad++,vim,pycharm",
+    )
+    assert settings.approved_apps == ["notepad"]
+
+    guard = AutomationPermissionGuard(settings)
+    for blocked in (
+        "cmd",
+        "powershell",
+        "pwsh",
+        "wt",
+        "windowsterminal",
+        "conhost",
+        "bash",
+        "wsl",
+        "python",
+        "code",
+        "cursor",
+        "antigravity",
+        "notepad++",
+        "sublime_text",
+        "vim",
+        "nvim",
+        "pycharm",
+        "devenv",
+        r"C:\Windows\System32\cmd.exe",
+        "notepad --eval",
+    ):
+        with pytest.raises(AutomationPermissionError):
+            guard.validate_approved_app(blocked)
+
+    # Desktop launch passes shell=False explicitly
+    popen_calls: list[tuple[list[str], bool]] = []
+
+    def _fake_popen(cmd_args: list[str], *, shell: bool = False) -> Any:
+        popen_calls.append((cmd_args, shell))
+        return SimpleNamespace(pid=4242)
+
+    adapter = WindowsDesktopAdapter(settings, guard, popen_fn=_fake_popen)
+    launched = adapter.open_application("notepad")
+    assert launched["launched"] is True
+    assert len(popen_calls) == 1
+    assert popen_calls[0][1] is False
+
+    # Static check across all src/ghost_ai: zero shell=True, os.system, or os.popen
+    src_root = Path(__file__).resolve().parents[1] / "src" / "ghost_ai"
+    for py_file in src_root.rglob("*.py"):
+        text = py_file.read_text(encoding="utf-8")
+        assert "shell=True" not in text, f"Forbidden shell=True in {py_file}"
+        assert "os.system(" not in text, f"Forbidden os.system in {py_file}"
+        assert "os.popen(" not in text, f"Forbidden os.popen in {py_file}"

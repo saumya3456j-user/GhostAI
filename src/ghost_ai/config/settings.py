@@ -7,6 +7,100 @@ from typing import Literal
 from pydantic import Field, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+BLOCKED_EXECUTABLES = frozenset(
+    {
+        # Shells and terminals
+        "cmd",
+        "cmd.exe",
+        "powershell",
+        "powershell.exe",
+        "pwsh",
+        "pwsh.exe",
+        "wt",
+        "wt.exe",
+        "windowsterminal",
+        "windowsterminal.exe",
+        "conhost",
+        "conhost.exe",
+        "openconsole",
+        "openconsole.exe",
+        "bash",
+        "bash.exe",
+        "sh",
+        "zsh",
+        "fish",
+        "wsl",
+        "wsl.exe",
+        "wslg",
+        "mintty",
+        "alacritty",
+        "wezterm",
+        "wezterm-gui",
+        "kitty",
+        "hyper",
+        "tabby",
+        "cmder",
+        "putty",
+        "ssh",
+        # Script engines and admin tools
+        "python",
+        "python.exe",
+        "python3",
+        "pythonw",
+        "py",
+        "node",
+        "deno",
+        "bun",
+        "cscript",
+        "wscript",
+        "mshta",
+        "rundll32",
+        "regsvr32",
+        "msiexec",
+        "regedit",
+        "regedit.exe",
+        "reg",
+        "reg.exe",
+        "taskkill",
+        "taskkill.exe",
+        "format",
+        "schtasks",
+        "sc",
+        "netsh",
+        "certutil",
+        "bitsadmin",
+        # Code editors and IDEs
+        "code",
+        "code.exe",
+        "code-insiders",
+        "codium",
+        "cursor",
+        "windsurf",
+        "antigravity",
+        "zed",
+        "notepad++",
+        "notepad++.exe",
+        "sublime_text",
+        "subl",
+        "atom",
+        "vim",
+        "nvim",
+        "gvim",
+        "nano",
+        "emacs",
+        "pycharm",
+        "pycharm64",
+        "idea",
+        "idea64",
+        "webstorm",
+        "goland",
+        "clion",
+        "rider",
+        "devenv",
+        "eclipse",
+    }
+)
+
 
 class Settings(BaseSettings):
     """Typed runtime configuration for Ghost AI.
@@ -103,8 +197,17 @@ class Settings(BaseSettings):
 
     @property
     def approved_apps(self) -> list[str]:
-        """Return normalized approved application names for desktop automation."""
-        return [app.strip().lower() for app in self.ghost_approved_apps.split(",") if app.strip()]
+        """Return normalized approved application names excluding blocked shells/editors."""
+        apps: list[str] = []
+        for raw in self.ghost_approved_apps.split(","):
+            app = raw.strip().lower()
+            if not app:
+                continue
+            stem = Path(app).stem
+            if app in BLOCKED_EXECUTABLES or stem in BLOCKED_EXECUTABLES:
+                continue
+            apps.append(app)
+        return apps
 
     @property
     def allowed_origins(self) -> list[str]:
