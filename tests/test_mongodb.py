@@ -1,5 +1,6 @@
 """Unit and live integration tests for MongoDB layer, repositories, and SQLite migration."""
 
+import os
 import sqlite3
 import uuid
 from pathlib import Path
@@ -483,10 +484,29 @@ def test_fastapi_lifespan_starts_and_closes_mongodb(tmp_path: Path) -> None:
 # ---------------------------------------------------------------------------
 
 
+_TEST_COLLECTIONS = (
+    "tasks",
+    "conversations",
+    "memories",
+    "audit_logs",
+    "automation_logs",
+    "screenshots",
+    "vision_analyses",
+)
+
+
+async def _clear_test_collections(manager: MongoDBManager) -> None:
+    if manager._client is None:
+        return
+    db = manager._client["ghost_ai_test"]
+    for coll_name in _TEST_COLLECTIONS:
+        await db[coll_name].delete_many({})
+
+
 async def _live_mongo_available(uri: str) -> bool:
     client = AsyncMongoClient(uri, serverSelectionTimeoutMS=1500)
     try:
-        res = await client.admin.command("ping")
+        res = await client["ghost_ai_test"].command("ping")
         return bool(res and res.get("ok") == 1)
     except (PyMongoError, OSError):
         return False
@@ -497,11 +517,13 @@ async def _live_mongo_available(uri: str) -> bool:
 async def test_live_mongodb_integration_crud_agent_automation_and_migration(
     tmp_path: Path,
 ) -> None:
-    uri = "mongodb://localhost:27017"
+    uri = os.environ.get("GHOST_TEST_MONGODB_URI", "").strip()
+    if not uri:
+        pytest.skip("GHOST_TEST_MONGODB_URI is not set")
     if not await _live_mongo_available(uri):
-        pytest.skip("Local MongoDB server not reachable at mongodb://localhost:27017")
+        pytest.skip("MongoDB test server is not reachable via GHOST_TEST_MONGODB_URI")
 
-    test_db_name = f"ghost_ai_test_{uuid.uuid4().hex[:10]}"
+    test_db_name = "ghost_ai_test"
     settings = Settings(
         _env_file=None,
         mongodb_uri=uri,
@@ -519,6 +541,7 @@ async def test_live_mongodb_integration_crud_agent_automation_and_migration(
     try:
         await memory.initialize()
         assert await memory.ping() is True
+        await _clear_test_collections(manager)
 
         # Verify indexes exist on all 6 collections
         for coll_name in (
@@ -601,6 +624,8 @@ async def test_live_mongodb_integration_crud_agent_automation_and_migration(
         assert mig2.verified is True
         assert mig2.skipped_existing_counts == {"tasks": 1, "conversations": 1, "audit_logs": 1}
     finally:
-        if manager._client is not None:
-            await manager._client.drop_database(test_db_name)
+        try:
+            await _clear_test_collections(manager)
+        except PyMongoError:
+            pass
         await memory.close()

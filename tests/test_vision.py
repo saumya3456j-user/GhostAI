@@ -1,7 +1,7 @@
 """Tests for the Ghost AI read-only Visual Intelligence Engine."""
 
 import io
-import uuid
+import os
 from collections.abc import AsyncIterator
 from pathlib import Path
 from types import SimpleNamespace
@@ -522,7 +522,7 @@ async def test_agent_engine_vision_tools_and_error_handling(tmp_path: Path) -> N
 async def _live_mongo_available(uri: str) -> bool:
     client = AsyncMongoClient(uri, serverSelectionTimeoutMS=1500)
     try:
-        res = await client.admin.command("ping")
+        res = await client["ghost_ai_test"].command("ping")
         return bool(res and res.get("ok") == 1)
     except (PyMongoError, OSError):
         return False
@@ -530,12 +530,22 @@ async def _live_mongo_available(uri: str) -> bool:
         await client.aclose()
 
 
-async def test_vision_mongodb_persistence_live(tmp_path: Path) -> None:
-    uri = "mongodb://localhost:27017"
-    if not await _live_mongo_available(uri):
-        pytest.skip("Local MongoDB server not reachable")
+async def _clear_vision_test_collections(manager: MongoDBManager) -> None:
+    if manager._client is None:
+        return
+    db = manager._client["ghost_ai_test"]
+    for coll_name in ("screenshots", "vision_analyses"):
+        await db[coll_name].delete_many({})
 
-    db_name = f"ghost_ai_vision_test_{uuid.uuid4().hex[:10]}"
+
+async def test_vision_mongodb_persistence_live(tmp_path: Path) -> None:
+    uri = os.environ.get("GHOST_TEST_MONGODB_URI", "").strip()
+    if not uri:
+        pytest.skip("GHOST_TEST_MONGODB_URI is not set")
+    if not await _live_mongo_available(uri):
+        pytest.skip("MongoDB test server is not reachable via GHOST_TEST_MONGODB_URI")
+
+    db_name = "ghost_ai_test"
     settings = _make_settings(tmp_path, mongodb_uri=uri, mongodb_database=db_name)
     manager = MongoDBManager(settings)
     repos = GhostRepositories(manager)
@@ -543,6 +553,7 @@ async def test_vision_mongodb_persistence_live(tmp_path: Path) -> None:
 
     try:
         await memory.initialize()
+        await _clear_vision_test_collections(manager)
         guard = AutomationPermissionGuard(settings)
         capture = MSSScreenCaptureService(
             settings,
@@ -568,6 +579,8 @@ async def test_vision_mongodb_persistence_live(tmp_path: Path) -> None:
         assert stored_analysis is not None
         assert stored_analysis.visible_text == ["Settings"]
     finally:
-        if manager._client is not None:
-            await manager._client.drop_database(db_name)
+        try:
+            await _clear_vision_test_collections(manager)
+        except PyMongoError:
+            pass
         await memory.close()
