@@ -36,8 +36,9 @@ def test_provider_manager_local_only_override() -> None:
 
 
 def test_health_endpoint() -> None:
-    client = TestClient(create_app())
-    response = client.get("/health")
+    app = create_app()
+    client = TestClient(app, base_url="http://127.0.0.1:8765")
+    response = client.get("/health", headers={"X-Ghost-Token": app.state.auth_token})
     assert response.status_code == 200
     payload = response.json()
     assert payload["status"] == "ok"

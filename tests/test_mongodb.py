@@ -460,13 +460,18 @@ def test_fastapi_lifespan_starts_and_closes_mongodb(tmp_path: Path) -> None:
         provider_manager=ProviderManager(settings, {"ollama": _DummyProvider()}),
         memory=memory,
     )
-    with TestClient(app) as client:
-        health = client.get("/health")
+    with TestClient(app, base_url="http://127.0.0.1:8765") as client:
+        headers = {"X-Ghost-Token": app.state.auth_token}
+        health = client.get("/health", headers=headers)
         assert health.status_code == 200
         assert health.json()["database"]["backend"] == "mongodb"
         assert health.json()["database"]["connected"] is True
 
-        submitted = client.post("/tasks", json={"prompt": "Hello", "background": False})
+        submitted = client.post(
+            "/tasks",
+            json={"prompt": "Hello", "background": False},
+            headers=headers,
+        )
         assert submitted.status_code == 200
         assert submitted.json()["status"] == "completed"
 

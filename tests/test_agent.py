@@ -578,7 +578,7 @@ def test_fastapi_task_endpoints_background_and_foreground(tmp_path: Path) -> Non
         memory=MemoryStore(settings.ghost_sqlite_path),
     )
 
-    with TestClient(app) as client:
+    with TestClient(app, base_url="http://127.0.0.1:8765") as client:
         # Unauthorized without X-Ghost-Token when token is configured.
         unauth = client.post("/tasks", json={"prompt": "Read notes.txt"})
         assert unauth.status_code == 401

@@ -31,6 +31,7 @@ class Settings(BaseSettings):
     ghost_host: str = "127.0.0.1"
     ghost_port: int = Field(default=8765, ge=1, le=65535)
     ghost_local_auth_token: SecretStr | None = None
+    ghost_allowed_origins: str = "http://127.0.0.1,http://localhost,http://[::1],app://ghost-ai"
 
     # Primary online provider: Groq
     groq_api_key: SecretStr | None = None
@@ -104,6 +105,16 @@ class Settings(BaseSettings):
     def approved_apps(self) -> list[str]:
         """Return normalized approved application names for desktop automation."""
         return [app.strip().lower() for app in self.ghost_approved_apps.split(",") if app.strip()]
+
+    @property
+    def allowed_origins(self) -> list[str]:
+        """Return configured non-wildcard origins allowed to call the local API."""
+        origins: list[str] = []
+        for raw in self.ghost_allowed_origins.split(","):
+            origin = raw.strip().rstrip("/")
+            if origin and origin != "*":
+                origins.append(origin)
+        return origins
 
 
 @lru_cache

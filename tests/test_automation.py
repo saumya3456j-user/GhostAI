@@ -624,16 +624,17 @@ def test_fastapi_automation_kill_switch_endpoints(tmp_path: Path) -> None:
         memory=MemoryStore(settings.ghost_sqlite_path),
     )
 
-    with TestClient(app) as client:
-        st = client.get("/automation/status")
+    with TestClient(app, base_url="http://127.0.0.1:8765") as client:
+        headers = {"X-Ghost-Token": app.state.auth_token}
+        st = client.get("/automation/status", headers=headers)
         assert st.status_code == 200
         assert st.json()["kill_switch_active"] is False
         assert st.json()["registered_tools_count"] == 30
 
-        killed = client.post("/automation/kill?reason=Safety+check")
+        killed = client.post("/automation/kill?reason=Safety+check", headers=headers)
         assert killed.status_code == 200
         assert killed.json()["kill_switch_active"] is True
 
-        resumed = client.post("/automation/resume")
+        resumed = client.post("/automation/resume", headers=headers)
         assert resumed.status_code == 200
         assert resumed.json()["kill_switch_active"] is False

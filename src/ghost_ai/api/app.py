@@ -1,9 +1,13 @@
 """FastAPI application factory and local-only task endpoints for Ghost AI."""
 
+import hmac
+import secrets
 from contextlib import asynccontextmanager
 from typing import Any
+from urllib.parse import urlparse
 
-from fastapi import FastAPI, Header, HTTPException, Query, Response, status
+from fastapi import FastAPI, HTTPException, Query, Request, Response, status
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
 from ghost_ai import __version__
@@ -71,6 +75,49 @@ class TaskListResponse(BaseModel):
 
     count: int
     tasks: list[TaskStatusResponse]
+
+
+_LOCAL_HOSTNAMES = frozenset({"127.0.0.1", "localhost", "::1"})
+
+
+def _extract_hostname(host_header: str) -> str:
+    raw = host_header.strip().lower()
+    if not raw:
+        return ""
+    if raw.startswith("["):
+        end = raw.find("]")
+        return raw[1:end] if end != -1 else ""
+    return raw.split(":", 1)[0]
+
+
+def _is_origin_allowed(origin: str, allowed_origins: list[str]) -> bool:
+    cleaned = origin.strip().rstrip("/")
+    if not cleaned or cleaned == "*" or cleaned.lower() == "null":
+        return False
+    parsed = urlparse(cleaned)
+    if not parsed.scheme or not parsed.netloc:
+        return False
+    origin_base = f"{parsed.scheme.lower()}://{parsed.hostname or ''}"
+    for allowed in allowed_origins:
+        allowed_parsed = urlparse(allowed)
+        if not allowed_parsed.scheme:
+            continue
+        allowed_base = f"{allowed_parsed.scheme.lower()}://{allowed_parsed.hostname or ''}"
+        if allowed_parsed.port is not None:
+            if cleaned.lower() == allowed.lower():
+                return True
+        elif origin_base == allowed_base:
+            return True
+    return False
+
+
+def _resolve_auth_token(settings: Settings) -> str:
+    configured = settings.ghost_local_auth_token
+    if configured is not None:
+        token = configured.get_secret_value().strip()
+        if token and token != "replace-with-a-random-local-token":
+            return token
+    return secrets.token_urlsafe(32)
 
 
 def _to_status_response(record: TaskRecord) -> TaskStatusResponse:
@@ -159,6 +206,9 @@ def create_app(
             await resolved_memory.close()
 
     app = FastAPI(title="Ghost AI", version=__version__, lifespan=lifespan)
+    auth_token = _resolve_auth_token(resolved_settings)
+    allowed_origins = resolved_settings.allowed_origins
+    app.state.auth_token = auth_token
     app.state.settings = resolved_settings
     app.state.memory = resolved_memory
     app.state.repositories = resolved_memory.repositories
@@ -168,18 +218,36 @@ def create_app(
     app.state.vision = resolved_vision
     app.state.engine = engine
 
-    def _verify_local_token(x_ghost_token: str | None) -> None:
-        configured = resolved_settings.ghost_local_auth_token
-        if configured is None:
-            return
-        expected = configured.get_secret_value().strip()
-        if not expected or expected == "replace-with-a-random-local-token":
-            return
-        if x_ghost_token != expected:
-            raise HTTPException(
-                status_code=status.HTTP_401_UNAUTHORIZED,
-                detail="Missing or invalid X-Ghost-Token header.",
+    @app.middleware("http")
+    async def _security_middleware(request: Request, call_next: Any) -> Response:
+        host_header = request.headers.get("host", "")
+        if _extract_hostname(host_header) not in _LOCAL_HOSTNAMES:
+            return JSONResponse(
+                status_code=status.HTTP_403_FORBIDDEN,
+                content={"detail": "Non-local Host header rejected."},
             )
+
+        origin_header = request.headers.get("origin")
+        if origin_header is not None and not _is_origin_allowed(origin_header, allowed_origins):
+            return JSONResponse(
+                status_code=status.HTTP_403_FORBIDDEN,
+                content={"detail": "Unknown Origin rejected."},
+            )
+
+        provided_token = request.headers.get("x-ghost-token", "")
+        if not provided_token or not hmac.compare_digest(provided_token, auth_token):
+            return JSONResponse(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                content={"detail": "Missing or invalid X-Ghost-Token header."},
+            )
+
+        response = await call_next(request)
+        if origin_header is not None:
+            response.headers["Access-Control-Allow-Origin"] = origin_header.strip().rstrip("/")
+            response.headers["Vary"] = "Origin"
+            response.headers["Access-Control-Allow-Methods"] = "GET, POST"
+            response.headers["Access-Control-Allow-Headers"] = "Content-Type, X-Ghost-Token"
+        return response
 
     @app.get("/health")
     async def health() -> dict[str, object]:
@@ -199,10 +267,7 @@ def create_app(
         }
 
     @app.get("/tools")
-    async def list_tools(
-        x_ghost_token: str | None = Header(default=None),
-    ) -> dict[str, object]:
-        _verify_local_token(x_ghost_token)
+    async def list_tools() -> dict[str, object]:
         items = [
             {
                 "name": tool.name,
@@ -214,10 +279,7 @@ def create_app(
         return {"count": len(items), "tools": items}
 
     @app.get("/automation/status")
-    async def automation_status(
-        x_ghost_token: str | None = Header(default=None),
-    ) -> dict[str, object]:
-        _verify_local_token(x_ghost_token)
+    async def automation_status() -> dict[str, object]:
         kill_switch = resolved_automation.permission_guard.kill_switch
         return {
             "enabled": resolved_settings.ghost_automation_enabled,
@@ -231,9 +293,7 @@ def create_app(
     @app.post("/automation/kill")
     async def activate_kill_switch(
         reason: str = Query(default="Activated via API"),
-        x_ghost_token: str | None = Header(default=None),
     ) -> dict[str, object]:
-        _verify_local_token(x_ghost_token)
         resolved_automation.permission_guard.kill_switch.activate(reason)
         await engine.shutdown()
         await resolved_automation.shutdown()
@@ -243,10 +303,7 @@ def create_app(
         }
 
     @app.post("/automation/resume")
-    async def reset_kill_switch(
-        x_ghost_token: str | None = Header(default=None),
-    ) -> dict[str, object]:
-        _verify_local_token(x_ghost_token)
+    async def reset_kill_switch() -> dict[str, object]:
         resolved_automation.permission_guard.kill_switch.reset()
         return {
             "kill_switch_active": False,
@@ -257,9 +314,7 @@ def create_app(
     async def submit_task(
         payload: TaskSubmitRequest,
         response: Response,
-        x_ghost_token: str | None = Header(default=None),
     ) -> TaskStatusResponse:
-        _verify_local_token(x_ghost_token)
         if payload.background:
             record = await engine.submit_background_task(
                 payload.prompt,
@@ -278,9 +333,7 @@ def create_app(
     @app.get("/tasks", response_model=TaskListResponse)
     async def list_tasks(
         limit: int = Query(default=20, ge=1, le=100),
-        x_ghost_token: str | None = Header(default=None),
     ) -> TaskListResponse:
-        _verify_local_token(x_ghost_token)
         records = await engine.list_tasks(limit=limit)
         return TaskListResponse(
             count=len(records),
@@ -288,11 +341,7 @@ def create_app(
         )
 
     @app.get("/tasks/{task_id}", response_model=TaskStatusResponse)
-    async def get_task_status(
-        task_id: str,
-        x_ghost_token: str | None = Header(default=None),
-    ) -> TaskStatusResponse:
-        _verify_local_token(x_ghost_token)
+    async def get_task_status(task_id: str) -> TaskStatusResponse:
         record = await engine.get_task(task_id)
         if record is None:
             raise HTTPException(
@@ -302,11 +351,7 @@ def create_app(
         return _to_status_response(record)
 
     @app.get("/tasks/{task_id}/result", response_model=TaskResultResponse)
-    async def get_task_result(
-        task_id: str,
-        x_ghost_token: str | None = Header(default=None),
-    ) -> TaskResultResponse:
-        _verify_local_token(x_ghost_token)
+    async def get_task_result(task_id: str) -> TaskResultResponse:
         record = await engine.get_task(task_id)
         if record is None:
             raise HTTPException(
@@ -330,11 +375,7 @@ def create_app(
         )
 
     @app.post("/tasks/{task_id}/cancel", response_model=TaskStatusResponse)
-    async def cancel_task(
-        task_id: str,
-        x_ghost_token: str | None = Header(default=None),
-    ) -> TaskStatusResponse:
-        _verify_local_token(x_ghost_token)
+    async def cancel_task(task_id: str) -> TaskStatusResponse:
         record = await engine.cancel_task(task_id)
         if record is None:
             raise HTTPException(
