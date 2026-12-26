@@ -160,6 +160,8 @@ class Settings(BaseSettings):
     # Agent Engine & tool safety
     ghost_allowed_roots: str = "."
     ghost_agent_max_iterations: int = Field(default=10, ge=1, le=50)
+    ghost_agent_max_model_calls: int = Field(default=20, ge=1, le=100)
+    ghost_agent_max_task_seconds: float = Field(default=120.0, gt=0)
     ghost_agent_tool_timeout_seconds: float = Field(default=10.0, gt=0)
     ghost_agent_max_file_bytes: int = Field(default=65536, ge=1024)
 

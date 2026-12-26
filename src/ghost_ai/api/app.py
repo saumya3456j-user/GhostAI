@@ -202,6 +202,7 @@ def create_app(
         planner=resolved_planner,
         memory=resolved_memory,
         settings=resolved_settings,
+        kill_switch=resolved_automation.permission_guard.kill_switch,
     )
 
     @asynccontextmanager

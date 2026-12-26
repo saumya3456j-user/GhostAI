@@ -3,12 +3,15 @@
 import asyncio
 import json
 import logging
+import time
 import uuid
+from collections.abc import Callable
 from typing import Any
 
 from ghost_ai.agent.confirmation import ConfirmationManager
 from ghost_ai.agent.planner import TaskPlan, TaskPlanner
 from ghost_ai.agent.tools import ToolRegistry, ToolResult
+from ghost_ai.automation.permissions import AutomationKillSwitch
 from ghost_ai.config.settings import Settings
 from ghost_ai.db.models import sanitize_payload
 from ghost_ai.memory.store import (
@@ -111,6 +114,70 @@ def _tool_signature(name: str, arguments: dict[str, Any]) -> str:
     return f"{name}:{json.dumps(arguments, sort_keys=True, default=str)}"
 
 
+class _TaskBudgetExceeded(RuntimeError):
+    """Raised when a task exceeds configured model-call or wall-clock limits."""
+
+
+class _BudgetedProviderProxy:
+    """Enforces per-task model-call caps and wall-clock deadlines across all LLM calls."""
+
+    def __init__(
+        self,
+        provider_manager: ProviderManager,
+        *,
+        max_model_calls: int,
+        max_task_seconds: float,
+        clock: Callable[[], float],
+        initial_model_calls: int = 0,
+        prior_elapsed_seconds: float = 0.0,
+    ) -> None:
+        self._provider_manager = provider_manager
+        self._max_model_calls = max_model_calls
+        self._max_task_seconds = max_task_seconds
+        self._clock = clock
+        self.model_calls = initial_model_calls
+        self._prior_elapsed_seconds = prior_elapsed_seconds
+        self._slice_started = clock()
+
+    def elapsed_seconds(self) -> float:
+        return self._prior_elapsed_seconds + max(0.0, self._clock() - self._slice_started)
+
+    def check_time(self) -> float:
+        elapsed = self.elapsed_seconds()
+        if elapsed >= self._max_task_seconds:
+            raise _TaskBudgetExceeded(
+                f"Task exceeded maximum execution time limit ({self._max_task_seconds:.2f}s)."
+            )
+        return max(0.001, self._max_task_seconds - elapsed)
+
+    async def generate(
+        self,
+        messages: list[ChatMessage],
+        tools: Any = None,
+        *,
+        local_only_sensitive: bool = False,
+    ) -> Any:
+        remaining = self.check_time()
+        if self.model_calls >= self._max_model_calls:
+            raise _TaskBudgetExceeded(
+                f"Task exceeded maximum model call limit ({self._max_model_calls})."
+            )
+        self.model_calls += 1
+        try:
+            return await asyncio.wait_for(
+                self._provider_manager.generate(
+                    messages,
+                    tools=tools,
+                    local_only_sensitive=local_only_sensitive,
+                ),
+                timeout=remaining,
+            )
+        except TimeoutError as exc:
+            raise _TaskBudgetExceeded(
+                f"Task exceeded maximum execution time limit ({self._max_task_seconds:.2f}s)."
+            ) from exc
+
+
 class AgentEngine:
     """Executes user tasks through planning, provider calls, and validated tools."""
 
@@ -123,6 +190,8 @@ class AgentEngine:
         memory: MemoryStore | None = None,
         settings: Settings | None = None,
         confirmation_manager: ConfirmationManager | None = None,
+        kill_switch: AutomationKillSwitch | None = None,
+        clock: Callable[[], float] | None = None,
     ) -> None:
         self._provider_manager = provider_manager
         self._tools = tools
@@ -130,6 +199,8 @@ class AgentEngine:
         self._memory = memory
         self._settings = settings or Settings(_env_file=None)
         self._confirmation_manager = confirmation_manager or ConfirmationManager()
+        self._kill_switch = kill_switch
+        self._clock = clock or time.monotonic
         self._running_tasks: dict[str, asyncio.Task[TaskRecord]] = {}
         self._in_memory_tasks: dict[str, TaskRecord] = {}
         self._cancelled_ids: set[str] = set()
@@ -345,6 +416,14 @@ class AgentEngine:
             batch = list(state.get("remaining_tool_calls", []))
 
         await self._save_task(record)
+        budget = _BudgetedProviderProxy(
+            self._provider_manager,
+            max_model_calls=self._settings.ghost_agent_max_model_calls,
+            max_task_seconds=self._settings.ghost_agent_max_task_seconds,
+            clock=self._clock,
+            initial_model_calls=int(state.get("model_calls", 0)),
+            prior_elapsed_seconds=float(state.get("elapsed_seconds", 0.0)),
+        )
         coro = self._execute_loop(
             record,
             plan=state["plan"],
@@ -353,6 +432,7 @@ class AgentEngine:
             completed_signatures=state["completed_signatures"],
             failure_counts=state["failure_counts"],
             consecutive_duplicate_turns=state["consecutive_duplicate_turns"],
+            budget=budget,
             initial_batch=batch,
             initial_iteration_state={
                 "active_step": state.get("active_step"),
@@ -369,6 +449,17 @@ class AgentEngine:
             return record
         return await coro
 
+    async def _finalize_kill_switch(self, record: TaskRecord, reason: str) -> TaskRecord:
+        record.status = "cancelled"
+        record.pending_confirmation = None
+        record.error_message = f"Task stopped by kill switch: {reason}"
+        record.progress_message = "Stopped by kill switch"
+        record.completed_at = utc_now_iso()
+        self._resume_state.pop(record.task_id, None)
+        self._pending_approval_ids.pop(record.task_id, None)
+        await self._save_task(record)
+        return record
+
     async def _execute_task(
         self,
         record: TaskRecord,
@@ -382,10 +473,20 @@ class AgentEngine:
                 task_id,
             )
         tool_names = self._tools.list_names()
+        budget = _BudgetedProviderProxy(
+            self._provider_manager,
+            max_model_calls=self._settings.ghost_agent_max_model_calls,
+            max_task_seconds=self._settings.ghost_agent_max_task_seconds,
+            clock=self._clock,
+        )
 
         try:
             if self._is_cancelled(task_id):
                 return await self._finalize_cancelled(record)
+            if self._kill_switch is not None and self._kill_switch.is_active:
+                return await self._finalize_kill_switch(
+                    record, self._kill_switch.reason or "Kill switch active"
+                )
 
             # Phase 1: Task Planning
             record.status = "planning"
@@ -395,7 +496,7 @@ class AgentEngine:
             plan: TaskPlan = await self._planner.build_plan(
                 record.user_request,
                 tool_names,
-                self._provider_manager,
+                budget,  # type: ignore[arg-type]
             )
             record.planned_steps = [step.model_dump() for step in plan.steps]
 
@@ -424,9 +525,17 @@ class AgentEngine:
                 completed_signatures={},
                 failure_counts={},
                 consecutive_duplicate_turns=0,
+                budget=budget,
             )
         except asyncio.CancelledError:
             return await self._finalize_cancelled(record)
+        except _TaskBudgetExceeded as exc:
+            record.status = "failed"
+            record.error_message = str(exc)
+            record.progress_message = "Stopped at execution limit"
+            record.completed_at = utc_now_iso()
+            await self._save_task(record)
+            return record
         except ProviderError as exc:
             record.status = "failed"
             record.error_message = sanitize_error_message(exc.message)
@@ -453,6 +562,7 @@ class AgentEngine:
         completed_signatures: dict[str, ToolResult],
         failure_counts: dict[str, int],
         consecutive_duplicate_turns: int,
+        budget: _BudgetedProviderProxy,
         initial_batch: list[Any] | None = None,
         initial_iteration_state: dict[str, Any] | None = None,
     ) -> TaskRecord:
@@ -519,7 +629,7 @@ class AgentEngine:
                         if (provider_tools and consecutive_duplicate_turns < 2)
                         else None
                     )
-                    response = await self._provider_manager.generate(
+                    response = await budget.generate(
                         messages,
                         tools=allow_tools,
                         local_only_sensitive=record.has_local_sensitive_data,
@@ -558,6 +668,18 @@ class AgentEngine:
                 for idx, tc in enumerate(tool_calls_batch):
                     if self._is_cancelled(task_id):
                         return await self._finalize_cancelled(record)
+                    if self._kill_switch is not None and self._kill_switch.is_active:
+                        reason = self._kill_switch.reason or "Kill switch active"
+                        killed_result = ToolResult(
+                            tool_name=tc.name,
+                            ok=False,
+                            error=f"Blocked by kill switch: {reason}",
+                            status="denied",
+                            duration_ms=0,
+                        )
+                        await self._record_audit(task_id, tc.name, tc.arguments, killed_result)
+                        return await self._finalize_kill_switch(record, reason)
+                    budget.check_time()
 
                     sig = _tool_signature(tc.name, tc.arguments)
                     if sig in completed_signatures:
@@ -623,6 +745,8 @@ class AgentEngine:
                             "turn_had_failure": turn_had_failure,
                             "last_error_msg": last_error_msg,
                             "pending_risk_level": risk_level,
+                            "model_calls": budget.model_calls,
+                            "elapsed_seconds": budget.elapsed_seconds(),
                         }
                         record.status = "waiting_confirmation"
                         record.pending_confirmation = {
@@ -682,7 +806,7 @@ class AgentEngine:
                             active_step,
                             last_error_msg,
                             tool_names,
-                            self._provider_manager,
+                            budget,  # type: ignore[arg-type]
                             local_only_sensitive=record.has_local_sensitive_data,
                         )
                     elif not all_duplicates_this_turn:
@@ -709,7 +833,7 @@ class AgentEngine:
                     ),
                 )
             )
-            final_resp = await self._provider_manager.generate(
+            final_resp = await budget.generate(
                 messages,
                 tools=None,
                 local_only_sensitive=record.has_local_sensitive_data,
@@ -726,6 +850,13 @@ class AgentEngine:
 
         except asyncio.CancelledError:
             return await self._finalize_cancelled(record)
+        except _TaskBudgetExceeded as exc:
+            record.status = "failed"
+            record.error_message = str(exc)
+            record.progress_message = "Stopped at execution limit"
+            record.completed_at = utc_now_iso()
+            await self._save_task(record)
+            return record
         except ProviderError as exc:
             record.status = "failed"
             record.error_message = sanitize_error_message(exc.message)

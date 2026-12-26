@@ -21,7 +21,7 @@ from ghost_ai.agent import (
 from ghost_ai.api.app import create_app
 from ghost_ai.automation import WindowsDesktopAdapter
 from ghost_ai.automation.errors import AutomationPermissionError
-from ghost_ai.automation.permissions import AutomationPermissionGuard
+from ghost_ai.automation.permissions import AutomationKillSwitch, AutomationPermissionGuard
 from ghost_ai.config.paths import resolve_safe_path
 from ghost_ai.config.settings import Settings
 from ghost_ai.memory import MemoryStore
@@ -760,3 +760,193 @@ async def test_file_and_screen_content_stays_on_ollama_even_during_failover(
         )
     assert groq_calls == []
     assert gemini_calls == []
+
+
+async def test_limits_cap_steps_model_calls_time_and_check_kill_switch_before_every_tool(
+    tmp_path: Path,
+) -> None:
+    import asyncio as _asyncio
+
+    class _CounterArgs(BaseModel):
+        n: int
+
+    executed_tools: list[int] = []
+
+    def _make_tools() -> ToolRegistry:
+        reg = ToolRegistry()
+        reg.register(
+            RegisteredTool(
+                name="step_ping",
+                description="Ping step number.",
+                args_model=_CounterArgs,
+                handler=lambda args: executed_tools.append(args.n) or {"n": args.n},
+                requires_confirmation=False,
+                risk_level="low",
+            )
+        )
+        return reg
+
+    # 1. Step cap (ghost_agent_max_iterations=2)
+    step_provider = _ScriptedSecurityProvider(
+        [
+            ProviderResponse(
+                provider="ollama",
+                model="qwen3.5:4b",
+                content="",
+                tool_calls=[ToolCall(id="s1", name="step_ping", arguments={"n": 1})],
+            ),
+            ProviderResponse(
+                provider="ollama",
+                model="qwen3.5:4b",
+                content="",
+                tool_calls=[ToolCall(id="s2", name="step_ping", arguments={"n": 2})],
+            ),
+            ProviderResponse(provider="ollama", model="qwen3.5:4b", content="Summary at cap."),
+        ]
+    )
+    step_settings = Settings(
+        _env_file=None,
+        ghost_allowed_roots=str(tmp_path),
+        ghost_agent_max_iterations=2,
+        ghost_agent_max_model_calls=10,
+    )
+    step_engine = AgentEngine(
+        ProviderManager(step_settings, {"ollama": step_provider}),
+        _make_tools(),
+        planner=TaskPlanner(enable_llm_planning=False),
+        memory=MemoryStore(tmp_path / "lim_steps.json"),
+        settings=step_settings,
+    )
+    rec_steps = await step_engine.run_task("Loop forever")
+    assert rec_steps.status == "failed"
+    assert "maximum iteration limit (2)" in (rec_steps.error_message or "")
+    assert executed_tools == [1, 2]
+
+    # 2. Model call cap (ghost_agent_max_model_calls=2 including LLM planning)
+    executed_tools.clear()
+    call_count = 0
+
+    class _CountingProvider(BaseProvider):
+        name = "ollama"
+        is_cloud = False
+
+        async def health_check(self) -> bool:
+            return True
+
+        async def generate(self, messages: list[ChatMessage], tools: Any = None) -> ProviderResponse:
+            nonlocal call_count
+            call_count += 1
+            if call_count == 1:
+                return ProviderResponse(
+                    provider="ollama",
+                    model="qwen3.5:4b",
+                    content='{"steps":[{"step_id":1,"description":"Ping","tool_name":"step_ping"}]}',
+                )
+            return ProviderResponse(
+                provider="ollama",
+                model="qwen3.5:4b",
+                content="",
+                tool_calls=[ToolCall(id=f"c{call_count}", name="step_ping", arguments={"n": call_count})],
+            )
+
+        async def stream(self, messages: list[ChatMessage], tools: Any = None):
+            raise NotImplementedError
+
+    call_settings = Settings(
+        _env_file=None,
+        ghost_allowed_roots=str(tmp_path),
+        ghost_agent_max_iterations=10,
+        ghost_agent_max_model_calls=2,
+    )
+    call_engine = AgentEngine(
+        ProviderManager(call_settings, {"ollama": _CountingProvider()}),
+        _make_tools(),
+        planner=TaskPlanner(enable_llm_planning=True),
+        memory=MemoryStore(tmp_path / "lim_calls.json"),
+        settings=call_settings,
+    )
+    rec_calls = await call_engine.run_task("Burn API calls")
+    assert rec_calls.status == "failed"
+    assert "maximum model call limit (2)" in (rec_calls.error_message or "")
+    assert call_count == 2
+
+    # 3. Wall-clock time cap (ghost_agent_max_task_seconds=0.05)
+    class _SlowProvider(BaseProvider):
+        name = "ollama"
+        is_cloud = False
+
+        async def health_check(self) -> bool:
+            return True
+
+        async def generate(self, messages: list[ChatMessage], tools: Any = None) -> ProviderResponse:
+            await _asyncio.sleep(0.25)
+            return ProviderResponse(provider="ollama", model="qwen3.5:4b", content="Too late")
+
+        async def stream(self, messages: list[ChatMessage], tools: Any = None):
+            raise NotImplementedError
+
+    time_settings = Settings(
+        _env_file=None,
+        ghost_allowed_roots=str(tmp_path),
+        ghost_agent_max_task_seconds=0.05,
+    )
+    time_engine = AgentEngine(
+        ProviderManager(time_settings, {"ollama": _SlowProvider()}),
+        _make_tools(),
+        planner=TaskPlanner(enable_llm_planning=False),
+        memory=MemoryStore(tmp_path / "lim_time.json"),
+        settings=time_settings,
+    )
+    rec_time = await time_engine.run_task("Run slowly")
+    assert rec_time.status == "failed"
+    assert "maximum execution time limit" in (rec_time.error_message or "")
+
+    # 4. Kill switch checked before EVERY tool call (including non-automation tools)
+    executed_tools.clear()
+    kill_switch = AutomationKillSwitch()
+
+    def _activate_during_first(args: _CounterArgs) -> dict[str, Any]:
+        executed_tools.append(args.n)
+        kill_switch.activate("Emergency test stop")
+        return {"n": args.n}
+
+    ks_tools = ToolRegistry()
+    ks_tools.register(
+        RegisteredTool(
+            name="step_ping",
+            description="Ping step number.",
+            args_model=_CounterArgs,
+            handler=_activate_during_first,
+            requires_confirmation=False,
+            risk_level="low",
+        )
+    )
+    ks_provider = _ScriptedSecurityProvider(
+        [
+            ProviderResponse(
+                provider="ollama",
+                model="qwen3.5:4b",
+                content="",
+                tool_calls=[
+                    ToolCall(id="k1", name="step_ping", arguments={"n": 1}),
+                    ToolCall(id="k2", name="step_ping", arguments={"n": 2}),
+                ],
+            )
+        ]
+    )
+    ks_settings = Settings(_env_file=None, ghost_allowed_roots=str(tmp_path))
+    ks_memory = MemoryStore(tmp_path / "lim_ks.json")
+    ks_engine = AgentEngine(
+        ProviderManager(ks_settings, {"ollama": ks_provider}),
+        ks_tools,
+        planner=TaskPlanner(enable_llm_planning=False),
+        memory=ks_memory,
+        settings=ks_settings,
+        kill_switch=kill_switch,
+    )
+    rec_ks = await ks_engine.run_task("Two tools")
+    assert rec_ks.status == "cancelled"
+    assert "kill switch" in (rec_ks.error_message or "").lower()
+    assert executed_tools == [1]  # 2nd tool was NEVER executed!
+    audits = await ks_memory.get_audit_logs(rec_ks.task_id)
+    assert audits[-1].status == "denied"
